@@ -1,20 +1,41 @@
 #include "overlay.h"
 #include "scanner.h"
 #include <cstdio>
+#include <io.h>
+#include <fcntl.h>
+
+static void init_console() {
+    if (!AttachConsole(ATTACH_PARENT_PROCESS))
+        AllocConsole();
+    FILE* fp = nullptr;
+    freopen_s(&fp, "CONOUT$", "w", stdout);
+    freopen_s(&fp, "CONOUT$", "w", stderr);
+    SetConsoleTitleW(L"overlay [debug]");
+}
+
+static bool has_arg(const wchar_t* arg) {
+    int argc; auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    for (int i = 1; i < argc; ++i)
+        if (_wcsicmp(argv[i], arg) == 0) { LocalFree(argv); return true; }
+    LocalFree(argv);
+    return false;
+}
 
 // --- configure these for your target ---
 constexpr auto TARGET_PROC    = L"game.exe";
 constexpr auto TARGET_MODULE  = L"game.exe";
 constexpr auto SIG            = "48 8B 05 ?? ?? ?? ?? 48 8B 48 08";
-constexpr ptrdiff_t SIG_RIP_OFFSET  = 3;       // offset to the rel32 inside the sig
-constexpr ptrdiff_t SIG_INSTR_LEN   = 7;       // length of the instruction containing the rel32
-constexpr ptrdiff_t COUNT_OFFSET    = 0x10;     // list_ptr + this = entity count
-constexpr ptrdiff_t ARRAY_OFFSET    = 0x08;     // list_ptr + this = pointer array
-constexpr ptrdiff_t POS_OFFSET      = 0x80;     // entity + this  = Vector3 position
-constexpr ptrdiff_t VIEW_OFFSET     = 0x1A0;    // offsets from module base to matrices
+constexpr ptrdiff_t SIG_RIP_OFFSET  = 3;
+constexpr ptrdiff_t SIG_INSTR_LEN   = 7;
+constexpr ptrdiff_t COUNT_OFFSET    = 0x10;
+constexpr ptrdiff_t ARRAY_OFFSET    = 0x08;
+constexpr ptrdiff_t POS_OFFSET      = 0x80;
+constexpr ptrdiff_t VIEW_OFFSET     = 0x1A0;
 constexpr ptrdiff_t PROJ_OFFSET     = 0x1E0;
 
 int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int) {
+    bool debug = has_arg(L"--debug");
+    if (debug) init_console();
     HANDLE proc = attach(TARGET_PROC);
     auto mod = module_from_peb(proc, TARGET_MODULE);
 

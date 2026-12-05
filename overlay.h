@@ -4,11 +4,13 @@
 #include <d2d1_1.h>
 #include <dwrite.h>
 #include <dxgi1_2.h>
+#include <dcomp.h>
 #include <wrl/client.h>
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwrite.lib")
+#pragma comment(lib, "dcomp.lib")
 
 using Microsoft::WRL::ComPtr;
 
@@ -20,6 +22,9 @@ struct Overlay {
     ComPtr<ID2D1DeviceContext> d2d;
     ComPtr<ID2D1SolidColorBrush> brush;
     ComPtr<IDWriteTextFormat> fmt;
+    ComPtr<IDCompositionDevice> dcomp;
+    ComPtr<IDCompositionTarget> dcomp_target;
+    ComPtr<IDCompositionVisual> dcomp_visual;
 
     void init(HWND target_hwnd, HINSTANCE hinst) {
         target = target_hwnd;
@@ -30,9 +35,8 @@ struct Overlay {
         WNDCLASSEXW wc{ .cbSize = sizeof(wc), .lpfnWndProc = DefWindowProcW,
             .hInstance = hinst, .lpszClassName = L"Overlay" };
         RegisterClassExW(&wc);
-        hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+        hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE,
             L"Overlay", nullptr, WS_POPUP, pt.x, pt.y, w, h, nullptr, nullptr, hinst, nullptr);
-        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
         D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
@@ -51,6 +55,13 @@ struct Overlay {
             .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 2,
             .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, .AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED };
         factory->CreateSwapChainForComposition(dev.Get(), &sd, nullptr, &swap);
+
+        DCompositionCreateDevice(dxgi_dev.Get(), IID_PPV_ARGS(&dcomp));
+        dcomp->CreateTargetForHwnd(hwnd, TRUE, &dcomp_target);
+        dcomp->CreateVisual(&dcomp_visual);
+        dcomp_visual->SetContent(swap.Get());
+        dcomp_target->SetRoot(dcomp_visual.Get());
+        dcomp->Commit();
 
         ComPtr<ID2D1Factory1> d2d_factory;
         D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d_factory.GetAddressOf());
