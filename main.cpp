@@ -41,6 +41,19 @@ static ptrdiff_t get_probe_rva() {
     return rva;
 }
 
+static uint32_t get_stage_arg() {
+    int argc; auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    uint32_t stage = 4;
+    for (int i = 1; i < argc - 1; ++i)
+        if (_wcsicmp(argv[i], L"--stage") == 0) {
+            stage = (uint32_t)wcstoul(argv[i + 1], nullptr, 10);
+            if (stage > 4) stage = 4;
+            break;
+        }
+    LocalFree(argv);
+    return stage;
+}
+
 // ---- Settings ----
 
 struct Settings {
@@ -158,7 +171,76 @@ static float len(Vec3 v) { return sqrtf(v.x*v.x + v.y*v.y + v.z*v.z); }
 static stub_ctx g_live{};
 static bool g_live_valid = false;
 
-static bool resolve_live_pointers(uintptr_t ga_base, bool dbg) {
+static bool verify_rvas(uintptr_t ga_base, bool dbg) {
+    struct { const char* name; uint32_t expected; } checks[] = {
+        { "il2cpp_assembly_get_image",    0x006FDA80 },
+        { "il2cpp_class_from_name",       0x006FDAE0 },
+        { "il2cpp_class_get_type",        0x006F3580 },
+        { "il2cpp_domain_get",            0x006FDE20 },
+        { "il2cpp_domain_get_assemblies", 0x006FDE30 },
+        { "il2cpp_thread_attach",         0x006FEB20 },
+        { "il2cpp_type_get_object",       0x006FED30 },
+    };
+
+    IMAGE_DOS_HEADER dos{};
+    if (!read_mem(ga_base, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE)
+        return false;
+
+    DWORD nt_sig = 0;
+    if (!read_mem(ga_base + dos.e_lfanew, &nt_sig, 4) || nt_sig != IMAGE_NT_SIGNATURE)
+        return false;
+
+    uintptr_t opt_hdr = ga_base + dos.e_lfanew + 4 + sizeof(IMAGE_FILE_HEADER);
+    IMAGE_DATA_DIRECTORY exp_dd{};
+    if (!read_mem(opt_hdr + 112, &exp_dd, sizeof(exp_dd)) || !exp_dd.VirtualAddress)
+        return false;
+
+    IMAGE_EXPORT_DIRECTORY expd{};
+    if (!read_mem(ga_base + exp_dd.VirtualAddress, &expd, sizeof(expd)))
+        return false;
+    if (!expd.NumberOfNames || expd.NumberOfNames > 200000) return false;
+
+    DWORD num = expd.NumberOfNames;
+    uintptr_t names_base = ga_base + expd.AddressOfNames;
+    uintptr_t ords_base  = ga_base + expd.AddressOfNameOrdinals;
+    uintptr_t funcs_base = ga_base + expd.AddressOfFunctions;
+
+    bool all_ok = true;
+    for (auto& chk : checks) {
+        DWORD lo = 0, hi = num;
+        bool found = false;
+        while (lo < hi) {
+            DWORD mid = lo + (hi - lo) / 2;
+            DWORD name_rva = rpm<DWORD>(names_base + (uintptr_t)mid * 4);
+            char buf[64] = {};
+            read_mem(ga_base + name_rva, buf, sizeof(buf) - 1);
+            int cmp = strcmp(buf, chk.name);
+            if (cmp == 0) {
+                WORD ord = rpm<WORD>(ords_base + (uintptr_t)mid * 2);
+                DWORD func_rva = rpm<DWORD>(funcs_base + (uintptr_t)ord * 4);
+                if (func_rva != chk.expected) {
+                    printf("[!] RVA MISMATCH: %s = 0x%08X (expected 0x%08X)\n",
+                           chk.name, func_rva, chk.expected);
+                    all_ok = false;
+                } else if (dbg) {
+                    printf("[+] RVA OK: %s = 0x%08X\n", chk.name, func_rva);
+                }
+                found = true;
+                break;
+            }
+            if (cmp < 0) lo = mid + 1;
+            else hi = mid;
+        }
+        if (!found) {
+            printf("[!] export not found: %s\n", chk.name);
+            all_ok = false;
+        }
+    }
+    if (dbg && all_ok) printf("[+] all 7 il2cpp RVAs verified OK\n");
+    return all_ok;
+}
+
+static bool resolve_live_pointers(uintptr_t ga_base, bool dbg, uint32_t stage = 4) {
     stub_ctx ctx{};
     ctx.ga_base                = ga_base;
     ctx.fn_domain_get          = ga_base + 0x006FDE20;
@@ -166,9 +248,15 @@ static bool resolve_live_pointers(uintptr_t ga_base, bool dbg) {
     ctx.fn_domain_get_assemblies = ga_base + 0x006FDE30;
     ctx.fn_assembly_get_image  = ga_base + 0x006FDA80;
     ctx.fn_class_from_name     = ga_base + 0x006FDAE0;
-    ctx.fn_class_get_type      = ga_base + 0x00635880;
+    ctx.fn_class_get_type      = ga_base + 0x006F3580;
     ctx.fn_type_get_object     = ga_base + 0x006FED30;
     ctx.fn_find_any            = ga_base + 0x062FB080;
+    ctx.max_stage              = stage;
+
+    if (!verify_rvas(ga_base, dbg)) {
+        if (dbg) printf("[!] RVA verification failed — aborting stub call\n");
+        return false;
+    }
 
     const void* blob = nullptr;
     size_t blob_size = 0;
@@ -182,26 +270,31 @@ static bool resolve_live_pointers(uintptr_t ga_base, bool dbg) {
                         entry_off, blob_size);
         return false;
     }
+    if (dbg) printf("[*] exec_stub stage=%u blob=%zu entry_off=%u\n",
+                    stage, blob_size, entry_off);
     if (!exec_stub(blob, (ULONG)blob_size, entry_off, &ctx, sizeof(ctx))) {
         if (dbg) printf("[!] exec_stub IOCTL failed\n");
         return false;
     }
     if (!ctx.out[0]) {
-        if (dbg) printf("[!] stub returned no UnityEntry\n");
+        if (dbg) printf("[!] stub returned nothing in out[0]\n");
         return false;
     }
-    g_live = ctx;
-    g_live_valid = true;
     if (dbg) {
-        printf("[+] live pointers:\n");
-        printf("    unity_entry  = %016llX\n", ctx.out[0]);
-        printf("    game         = %016llX\n", ctx.out[1]);
-        printf("    battle_model = %016llX\n", ctx.out[2]);
-        printf("    world_ent    = %016llX\n", ctx.out[3]);
-        printf("    entity_dict  = %016llX\n", ctx.out[4]);
-        printf("    dict_count   = %llu\n",    ctx.out[5]);
-        printf("    camera       = %016llX\n", ctx.out[6]);
-        printf("    self_char    = %016llX\n", ctx.out[7]);
+        printf("[+] stage %u result:  out[0] = %016llX\n", stage, ctx.out[0]);
+        if (stage >= 4) {
+            printf("    game         = %016llX\n", ctx.out[1]);
+            printf("    battle_model = %016llX\n", ctx.out[2]);
+            printf("    world_ent    = %016llX\n", ctx.out[3]);
+            printf("    entity_dict  = %016llX\n", ctx.out[4]);
+            printf("    dict_count   = %llu\n",    ctx.out[5]);
+            printf("    camera       = %016llX\n", ctx.out[6]);
+            printf("    self_char    = %016llX\n", ctx.out[7]);
+        }
+    }
+    if (stage == 4) {
+        g_live = ctx;
+        g_live_valid = true;
     }
     return true;
 }
@@ -781,9 +874,10 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int) {
     }
 
     // --- stub-based live pointer resolution (driver mode) ---
+    uint32_t bisect_stage = get_stage_arg();
     if (use_drv) {
-        if (debug) printf("\n=== STUB RESOLVE ===\n");
-        if (resolve_live_pointers(base, debug)) {
+        if (debug) printf("\n=== STUB RESOLVE (stage %u) ===\n", bisect_stage);
+        if (resolve_live_pointers(base, debug, bisect_stage)) {
             if (debug) printf("[+] stub resolve OK\n");
         } else {
             if (debug) printf("[!] stub resolve FAILED — using RVA fallback\n");

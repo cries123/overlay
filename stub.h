@@ -12,10 +12,12 @@ struct stub_ctx {
     uint64_t fn_type_get_object;
     uint64_t fn_find_any;
     uint64_t out[8];
+    uint32_t max_stage;
+    uint32_t pad_;
 };
 
 // out[] layout:
-//  [0] UnityEntry instance
+//  [0] UnityEntry instance  (stage 4+)  /  0xDEAD (stage 0)  /  domain ptr (stage 1-3)
 //  [1] Game
 //  [2] BattleModel
 //  [3] WorldEntitiesModel
@@ -23,6 +25,13 @@ struct stub_ctx {
 //  [5] dict count (as uint32 in low bits)
 //  [6] BattleCameraModel
 //  [7] BattleCharacterModel (self)
+
+// Bisect stages:
+//  0 — write constant to out[0], return (proves call mechanism + blob/entry offset)
+//  1 — domain_get only
+//  2 — domain_get + thread_attach
+//  3 — domain_get + thread_attach + class resolution loop
+//  4 — full chain: class_get_type + type_get_object + find_any + chain walk
 
 #pragma section("STUB", read, execute)
 #pragma comment(linker, "/INCLUDE:stub_entry")
@@ -45,11 +54,25 @@ extern "C" __declspec(noinline) int __stdcall stub_entry(stub_ctx* c)
 {
     uint64_t* o = c->out;
     for (int i = 0; i < 8; i++) o[i] = 0;
+    uint32_t stage = c->max_stage;
 
+    /* stage 0: prove the call mechanism works */
+    if (stage == 0) {
+        o[0] = 0xDEAD;
+        return 0;
+    }
+
+    /* stage 1+: domain_get */
     void* domain = ((fn_domain_get)c->fn_domain_get)();
     if (!domain) return 1;
-    ((fn_thread_attach)c->fn_thread_attach)(domain);
+    o[0] = (uint64_t)domain;
+    if (stage == 1) return 0;
 
+    /* stage 2+: thread_attach */
+    ((fn_thread_attach)c->fn_thread_attach)(domain);
+    if (stage == 2) return 0;
+
+    /* stage 3+: class resolution loop */
     size_t n = 0;
     void** asms = ((fn_get_assemblies)c->fn_domain_get_assemblies)(domain, &n);
     if (!asms || !n) return 2;
@@ -63,7 +86,10 @@ extern "C" __declspec(noinline) int __stdcall stub_entry(stub_ctx* c)
         if (klass) break;
     }
     if (!klass) return 2;
+    o[0] = (uint64_t)klass;
+    if (stage == 3) return 0;
 
+    /* stage 4: full chain */
     void* type = ((fn_class_get_type)c->fn_class_get_type)(klass);
     if (!type) return 3;
     void* tobj = ((fn_type_get_object)c->fn_type_get_object)(type);
@@ -91,12 +117,9 @@ extern "C" __declspec(noinline) int __stdcall stub_entry(stub_ctx* c)
     o[4] = (uint64_t)dict;
     o[5] = *(uint32_t*)((char*)dict + 0x20);
 
-    // camera: BattleModel+0x358 (non-fatal)
     void* cam = *(void**)((char*)bm + 0x358);
     o[6] = (uint64_t)cam;
 
-    // self: BattleModel+0x90 → BattleEntitiesModel+0xD0 → PlayerEntityModel+0x20
-    // non-fatal — PlayerEntityModel may be null in a match (lobby class)
     void* bem = *(void**)((char*)bm + 0x90);
     if (bem) {
         void* pe = *(void**)((char*)bem + 0xD0);

@@ -246,7 +246,8 @@ static NTSTATUS HandleExecStub(PIRP Irp, PIO_STACK_LOCATION Stack, PULONG_PTR By
         BOOLEAN smap = (cr4 >> 21) & 1;
         BOOLEAN smep = (cr4 >> 20) & 1;
 
-        _disable();
+        KIRQL oldIrql;
+        KeRaiseIrql(APC_LEVEL, &oldIrql);
         if (smep || smap)
             __writecr4(cr4 & ~((1ULL << 20) | (1ULL << 21)));
 
@@ -268,7 +269,7 @@ static NTSTATUS HandleExecStub(PIRP Irp, PIO_STACK_LOCATION Stack, PULONG_PTR By
 
         if (smep || smap)
             __writecr4(cr4);
-        _enable();
+        KeLowerIrql(oldIrql);
 
         KeUnstackDetachProcess(&apcState);
     }
