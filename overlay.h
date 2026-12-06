@@ -1,108 +1,226 @@
 #pragma once
 #include "projection.h"
 #include <d3d11.h>
-#include <d2d1_1.h>
-#include <dwrite.h>
 #include <dxgi1_2.h>
 #include <dcomp.h>
+#include <dwmapi.h>
 #include <wrl/client.h>
+
+#include <imgui.h>
+#include <imgui_impl_win32.h>
+#include <imgui_impl_dx11.h>
+
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
-#pragma comment(lib, "d2d1.lib")
-#pragma comment(lib, "dwrite.lib")
 #pragma comment(lib, "dcomp.lib")
+#pragma comment(lib, "dwmapi.lib")
 
 using Microsoft::WRL::ComPtr;
 
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
+
 struct Overlay {
     HWND hwnd{}, target{};
-    ComPtr<ID3D11Device> dev;
-    ComPtr<ID3D11DeviceContext> ctx;
-    ComPtr<IDXGISwapChain1> swap;
-    ComPtr<ID2D1DeviceContext> d2d;
-    ComPtr<ID2D1SolidColorBrush> brush;
-    ComPtr<IDWriteTextFormat> fmt;
-    ComPtr<IDCompositionDevice> dcomp;
-    ComPtr<IDCompositionTarget> dcomp_target;
-    ComPtr<IDCompositionVisual> dcomp_visual;
+    ComPtr<ID3D11Device>            dev;
+    ComPtr<ID3D11DeviceContext>     ctx;
+    ComPtr<IDXGISwapChain1>         swap;
+    ComPtr<ID3D11RenderTargetView>  rtv;
+    ComPtr<ID3D11BlendState>        blend;
+    ComPtr<IDCompositionDevice>     dcomp;
+    ComPtr<IDCompositionTarget>     dcomp_target;
+    ComPtr<IDCompositionVisual>     dcomp_visual;
+    int last_w{}, last_h{};
+    int frame_count{};
+    bool menu_open = false;
+
+    static inline bool* s_menu_open = nullptr;
+
+    static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+        if (s_menu_open && *s_menu_open) {
+            if (ImGui_ImplWin32_WndProcHandler(h, msg, wp, lp)) return true;
+        }
+        switch (msg) {
+        case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+        }
+        return DefWindowProcW(h, msg, wp, lp);
+    }
+
+    void toggle_menu() {
+        menu_open = !menu_open;
+        LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if (menu_open)
+            ex &= ~WS_EX_TRANSPARENT;
+        else
+            ex |= WS_EX_TRANSPARENT;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        LONG_PTR actual = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        printf("[*] menu=%s  exstyle=0x%llX  (0x20=%s 0x80000=%s)\n",
+            menu_open ? "open" : "closed",
+            (unsigned long long)actual,
+            (actual & 0x20) ? "SET" : "clear",
+            (actual & 0x80000) ? "SET" : "clear");
+        fflush(stdout);
+    }
 
     void init(HWND target_hwnd, HINSTANCE hinst) {
         target = target_hwnd;
+        s_menu_open = &menu_open;
         RECT rc; GetClientRect(target, &rc);
         POINT pt{}; ClientToScreen(target, &pt);
-        int w = rc.right, h = rc.bottom;
+        last_w = rc.right; last_h = rc.bottom;
 
-        WNDCLASSEXW wc{ .cbSize = sizeof(wc), .lpfnWndProc = DefWindowProcW,
-            .hInstance = hinst, .lpszClassName = L"Overlay" };
+        WNDCLASSEXW wc{ .cbSize = sizeof(wc), .lpfnWndProc = wnd_proc,
+            .hInstance = hinst, .lpszClassName = L"Win32Host" };
         RegisterClassExW(&wc);
-        hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE,
-            L"Overlay", nullptr, WS_POPUP, pt.x, pt.y, w, h, nullptr, nullptr, hinst, nullptr);
+        hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            L"Win32Host", nullptr, WS_POPUP,
+            pt.x, pt.y, last_w, last_h, nullptr, nullptr, hinst, nullptr);
+        printf("[i] hwnd=%p  %dx%d\n", (void*)hwnd, last_w, last_h); fflush(stdout);
+
+        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        MARGINS margins = {-1, -1, -1, -1};
+        DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+        LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        printf("[i] exstyle=0x%llX (TRANSPARENT=0x20, LAYERED=0x80000)\n",
+            (unsigned long long)ex); fflush(stdout);
+
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
         D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
-        D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT, &fl, 1, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
+        HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, &fl, 1, D3D11_SDK_VERSION,
+            &dev, nullptr, &ctx);
+        printf("[i] D3D11 hr=0x%lX\n", hr); fflush(stdout);
 
-        ComPtr<IDXGIDevice> dxgi_dev;
-        dev.As(&dxgi_dev);
+        ComPtr<IDXGIDevice> dxgi;
+        dev.As(&dxgi);
         ComPtr<IDXGIAdapter> adapter;
-        dxgi_dev->GetAdapter(&adapter);
+        dxgi->GetAdapter(&adapter);
         ComPtr<IDXGIFactory2> factory;
         adapter->GetParent(IID_PPV_ARGS(&factory));
 
-        DXGI_SWAP_CHAIN_DESC1 sd{ .Width = (UINT)w, .Height = (UINT)h,
-            .Format = DXGI_FORMAT_B8G8R8A8_UNORM, .SampleDesc = {1, 0},
-            .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 2,
-            .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, .AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED };
-        factory->CreateSwapChainForComposition(dev.Get(), &sd, nullptr, &swap);
+        DXGI_SWAP_CHAIN_DESC1 sd{
+            .Width  = (UINT)last_w, .Height = (UINT)last_h,
+            .Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+            .SampleDesc = {1, 0},
+            .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            .BufferCount = 2,
+            .Scaling     = DXGI_SCALING_STRETCH,
+            .SwapEffect  = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            .AlphaMode   = DXGI_ALPHA_MODE_PREMULTIPLIED
+        };
+        hr = factory->CreateSwapChainForComposition(dev.Get(), &sd, nullptr, &swap);
+        printf("[i] swap hr=0x%lX  AlphaMode=PREMULTIPLIED(%d)\n", hr,
+            (int)DXGI_ALPHA_MODE_PREMULTIPLIED); fflush(stdout);
 
-        DCompositionCreateDevice(dxgi_dev.Get(), IID_PPV_ARGS(&dcomp));
-        dcomp->CreateTargetForHwnd(hwnd, TRUE, &dcomp_target);
+        hr = DCompositionCreateDevice(dxgi.Get(), IID_PPV_ARGS(&dcomp));
+        printf("[i] DComp hr=0x%lX\n", hr); fflush(stdout);
+        hr = dcomp->CreateTargetForHwnd(hwnd, TRUE, &dcomp_target);
+        printf("[i] DComp target hr=0x%lX\n", hr); fflush(stdout);
         dcomp->CreateVisual(&dcomp_visual);
         dcomp_visual->SetContent(swap.Get());
         dcomp_target->SetRoot(dcomp_visual.Get());
-        dcomp->Commit();
+        hr = dcomp->Commit();
+        printf("[i] DComp commit hr=0x%lX\n", hr); fflush(stdout);
 
-        ComPtr<ID2D1Factory1> d2d_factory;
-        D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d_factory.GetAddressOf());
-        ComPtr<ID2D1Device> d2d_dev;
-        d2d_factory->CreateDevice(dxgi_dev.Get(), &d2d_dev);
-        d2d_dev->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &d2d);
+        create_rtv();
+        create_blend();
 
-        ComPtr<IDXGISurface> surface;
-        swap->GetBuffer(0, IID_PPV_ARGS(&surface));
-        auto bp = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-        ComPtr<ID2D1Bitmap1> bmp;
-        d2d->CreateBitmapFromDxgiSurface(surface.Get(), bp, &bmp);
-        d2d->SetTarget(bmp.Get());
+        IMGUI_CHECKVERSION();
+        ImGui::CreateContext();
+        auto& io = ImGui::GetIO();
+        io.IniFilename = nullptr;
+        io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+        io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\consola.ttf", 14.0f);
+        ImGui::StyleColorsDark();
+        ImGui_ImplWin32_Init(hwnd);
+        ImGui_ImplDX11_Init(dev.Get(), ctx.Get());
 
-        d2d->CreateSolidColorBrush(D2D1::ColorF(1, 0, 0, 1), &brush);
-        ComPtr<IDWriteFactory> dw;
-        DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)dw.GetAddressOf());
-        dw->CreateTextFormat(L"Consolas", nullptr, DWRITE_FONT_WEIGHT_BOLD,
-            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 14.f, L"en-us", &fmt);
+        io.WantCaptureMouse = false;
+        io.WantCaptureKeyboard = false;
+
+        printf("[i] init done  clear={0,0,0,0}\n"); fflush(stdout);
+    }
+
+    void create_rtv() {
+        ComPtr<ID3D11Texture2D> back;
+        swap->GetBuffer(0, IID_PPV_ARGS(&back));
+        dev->CreateRenderTargetView(back.Get(), nullptr, &rtv);
+    }
+
+    void create_blend() {
+        D3D11_BLEND_DESC bd{};
+        bd.RenderTarget[0].BlendEnable = TRUE;
+        bd.RenderTarget[0].SrcBlend  = D3D11_BLEND_ONE;
+        bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        bd.RenderTarget[0].BlendOp   = D3D11_BLEND_OP_ADD;
+        bd.RenderTarget[0].SrcBlendAlpha  = D3D11_BLEND_ONE;
+        bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+        bd.RenderTarget[0].BlendOpAlpha   = D3D11_BLEND_OP_ADD;
+        bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        dev->CreateBlendState(&bd, &blend);
     }
 
     void sync_position() {
         RECT rc; GetClientRect(target, &rc);
         POINT pt{}; ClientToScreen(target, &pt);
         SetWindowPos(hwnd, HWND_TOPMOST, pt.x, pt.y, rc.right, rc.bottom, SWP_NOACTIVATE);
+        if (rc.right != last_w || rc.bottom != last_h) {
+            last_w = rc.right; last_h = rc.bottom;
+            rtv.Reset();
+            ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            swap->ResizeBuffers(0, last_w, last_h, DXGI_FORMAT_UNKNOWN, 0);
+            create_rtv();
+        }
     }
 
     void begin_frame() {
-        d2d->BeginDraw();
-        d2d->Clear(D2D1::ColorF(0, 0, 0, 0));
-    }
+        ImGui_ImplDX11_NewFrame();
+        ImGui_ImplWin32_NewFrame();
+        ImGui::NewFrame();
 
-    void draw_label(float x, float y, const wchar_t* text) {
-        d2d->DrawText(text, (UINT32)wcslen(text), fmt.Get(),
-            D2D1::RectF(x - 30, y - 10, x + 70, y + 10), brush.Get());
+        auto& io = ImGui::GetIO();
+        io.WantCaptureMouse = menu_open;
+        io.WantCaptureKeyboard = menu_open;
+
+        ImGui::SetNextWindowPos({0, 0});
+        ImGui::SetNextWindowSize(io.DisplaySize);
+        ImGui::Begin("##draw", nullptr,
+            ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground |
+            ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
+            ImGuiWindowFlags_NoBringToFrontOnFocus);
     }
 
     void end_frame() {
-        d2d->EndDraw();
+        ImGui::End();
+        ImGui::Render();
+
+        const float clear[4] = {0, 0, 0, 0};
+        ctx->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        ctx->ClearRenderTargetView(rtv.Get(), clear);
+        float blend_factor[4] = {0, 0, 0, 0};
+        ctx->OMSetBlendState(blend.Get(), blend_factor, 0xFFFFFFFF);
+        auto* dd = ImGui::GetDrawData();
+        if (frame_count < 3) {
+            printf("[i] frame %d  CmdListsCount=%d  DisplaySize=%.0fx%.0f\n",
+                frame_count, dd->CmdListsCount, dd->DisplaySize.x, dd->DisplaySize.y);
+            fflush(stdout);
+        }
+        frame_count++;
+        ImGui_ImplDX11_RenderDrawData(dd);
+
         DXGI_PRESENT_PARAMETERS pp{};
         swap->Present1(1, 0, &pp);
+    }
+
+    void shutdown() {
+        ImGui_ImplDX11_Shutdown();
+        ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext();
+        if (hwnd) DestroyWindow(hwnd);
     }
 };

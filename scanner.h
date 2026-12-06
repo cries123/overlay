@@ -1,5 +1,5 @@
 #pragma once
-#include "process.h"
+#include "memory.h"
 #include <vector>
 #include <string>
 #include <optional>
@@ -15,24 +15,22 @@ struct Pattern {
     }
 };
 
-inline std::pair<uintptr_t, size_t> text_section(HANDLE proc, uintptr_t base) {
-    IMAGE_DOS_HEADER dos{};
-    ReadProcessMemory(proc, (void*)base, &dos, sizeof(dos), nullptr);
-    IMAGE_NT_HEADERS64 nt{};
-    ReadProcessMemory(proc, (void*)(base + dos.e_lfanew), &nt, sizeof(nt), nullptr);
+inline std::pair<uintptr_t, size_t> text_section(HANDLE, uintptr_t base) {
+    auto dos = rpm<IMAGE_DOS_HEADER>(base);
+    auto nt  = rpm<IMAGE_NT_HEADERS64>(base + dos.e_lfanew);
     auto sec_off = base + dos.e_lfanew + offsetof(IMAGE_NT_HEADERS64, OptionalHeader) + nt.FileHeader.SizeOfOptionalHeader;
     for (WORD i = 0; i < nt.FileHeader.NumberOfSections; ++i) {
         IMAGE_SECTION_HEADER sh{};
-        ReadProcessMemory(proc, (void*)(sec_off + i * sizeof(sh)), &sh, sizeof(sh), nullptr);
+        read_mem(sec_off + i * sizeof(sh), &sh, sizeof(sh));
         if (memcmp(sh.Name, ".text", 5) == 0)
             return { base + sh.VirtualAddress, sh.Misc.VirtualSize };
     }
     throw std::runtime_error(".text not found");
 }
 
-inline uintptr_t scan(HANDLE proc, uintptr_t base, size_t size, const Pattern& pat) {
+inline uintptr_t scan(HANDLE, uintptr_t base, size_t size, const Pattern& pat) {
     std::vector<uint8_t> buf(size);
-    ReadProcessMemory(proc, (void*)base, buf.data(), size, nullptr);
+    read_mem(base, buf.data(), size);
     for (size_t i = 0; i + pat.bytes.size() <= size; ++i) {
         bool match = true;
         for (size_t j = 0; j < pat.bytes.size() && match; ++j)

@@ -1,16 +1,23 @@
 #include "overlay.h"
-#include "scanner.h"
 #include <cstdio>
+#include <cmath>
 #include <io.h>
 #include <fcntl.h>
 
-static void init_console() {
-    if (!AttachConsole(ATTACH_PARENT_PROCESS))
-        AllocConsole();
-    FILE* fp = nullptr;
-    freopen_s(&fp, "CONOUT$", "w", stdout);
-    freopen_s(&fp, "CONOUT$", "w", stderr);
-    SetConsoleTitleW(L"overlay [debug]");
+static void init_console(const wchar_t* log_path = nullptr) {
+    if (log_path) {
+        FILE* fp = nullptr;
+        _wfreopen_s(&fp, log_path, L"w", stdout);
+        _wfreopen_s(&fp, log_path, L"a", stderr);
+        setvbuf(stdout, nullptr, _IONBF, 0);
+    } else {
+        if (!AttachConsole(ATTACH_PARENT_PROCESS))
+            AllocConsole();
+        FILE* fp = nullptr;
+        freopen_s(&fp, "CONOUT$", "w", stdout);
+        freopen_s(&fp, "CONOUT$", "w", stderr);
+        SetConsoleTitleW(L"Output");
+    }
 }
 
 static bool has_arg(const wchar_t* arg) {
@@ -21,76 +28,906 @@ static bool has_arg(const wchar_t* arg) {
     return false;
 }
 
-// --- configure these for your target ---
-constexpr auto TARGET_PROC    = L"game.exe";
-constexpr auto TARGET_MODULE  = L"game.exe";
-constexpr auto SIG            = "48 8B 05 ?? ?? ?? ?? 48 8B 48 08";
-constexpr ptrdiff_t SIG_RIP_OFFSET  = 3;
-constexpr ptrdiff_t SIG_INSTR_LEN   = 7;
-constexpr ptrdiff_t COUNT_OFFSET    = 0x10;
-constexpr ptrdiff_t ARRAY_OFFSET    = 0x08;
-constexpr ptrdiff_t POS_OFFSET      = 0x80;
-constexpr ptrdiff_t VIEW_OFFSET     = 0x1A0;
-constexpr ptrdiff_t PROJ_OFFSET     = 0x1E0;
+static ptrdiff_t get_probe_rva() {
+    int argc; auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    ptrdiff_t rva = -1;
+    for (int i = 1; i < argc - 1; ++i)
+        if (_wcsicmp(argv[i], L"--probe") == 0) {
+            rva = (ptrdiff_t)wcstoull(argv[i + 1], nullptr, 16);
+            break;
+        }
+    LocalFree(argv);
+    return rva;
+}
+
+// ---- Settings ----
+
+struct Settings {
+    bool esp        = true;
+    bool box        = true;
+    bool names      = true;
+    bool health     = true;
+    bool snapline   = false;
+    bool dead       = false;
+    float max_dist  = 500.f;
+    bool team_colors = true;
+    int menu_key    = VK_INSERT;
+};
+
+static Settings g_cfg;
+static wchar_t g_ini_path[MAX_PATH];
+
+static void init_ini_path() {
+    GetModuleFileNameW(nullptr, g_ini_path, MAX_PATH);
+    wchar_t* dot = wcsrchr(g_ini_path, L'.');
+    if (dot) wcscpy_s(dot, 5, L".ini");
+}
+
+static void load_settings() {
+    auto gi = [](const wchar_t* key, int def) {
+        return GetPrivateProfileIntW(L"Config", key, def, g_ini_path);
+    };
+    g_cfg.esp        = gi(L"enabled", 1) != 0;
+    g_cfg.box        = gi(L"box", 1) != 0;
+    g_cfg.names      = gi(L"names", 1) != 0;
+    g_cfg.health     = gi(L"health", 1) != 0;
+    g_cfg.snapline   = gi(L"snapline", 0) != 0;
+    g_cfg.dead       = gi(L"dead", 0) != 0;
+    g_cfg.max_dist   = (float)gi(L"max_dist", 500);
+    g_cfg.team_colors = gi(L"team_colors", 1) != 0;
+    g_cfg.menu_key   = gi(L"menu_key", VK_INSERT);
+}
+
+static void save_settings() {
+    auto wi = [](const wchar_t* key, int val) {
+        wchar_t buf[16]; swprintf_s(buf, L"%d", val);
+        WritePrivateProfileStringW(L"Config", key, buf, g_ini_path);
+    };
+    wi(L"enabled",     g_cfg.esp);
+    wi(L"box",         g_cfg.box);
+    wi(L"names",       g_cfg.names);
+    wi(L"health",      g_cfg.health);
+    wi(L"snapline",    g_cfg.snapline);
+    wi(L"dead",        g_cfg.dead);
+    wi(L"max_dist",    (int)g_cfg.max_dist);
+    wi(L"team_colors", g_cfg.team_colors);
+    wi(L"menu_key",    g_cfg.menu_key);
+}
+
+static void draw_menu() {
+    ImGui::SetNextWindowSize({280, 320}, ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowPos({100, 100}, ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("Settings", nullptr, ImGuiWindowFlags_NoCollapse)) {
+        ImGui::Checkbox("Enabled", &g_cfg.esp);
+        ImGui::Separator();
+        ImGui::Checkbox("Box", &g_cfg.box);
+        ImGui::Checkbox("Names", &g_cfg.names);
+        ImGui::Checkbox("Health Bar", &g_cfg.health);
+        ImGui::Checkbox("Snaplines", &g_cfg.snapline);
+        ImGui::Checkbox("Show Dead", &g_cfg.dead);
+        ImGui::Checkbox("Team Colors", &g_cfg.team_colors);
+        ImGui::Separator();
+        ImGui::SliderFloat("Max Distance", &g_cfg.max_dist, 10.f, 2000.f, "%.0f m");
+        ImGui::Separator();
+        if (ImGui::Button("Save Settings"))
+            save_settings();
+        ImGui::SameLine();
+        if (ImGui::Button("Load Settings"))
+            load_settings();
+    }
+    ImGui::End();
+}
+
+// ---- Target / Offsets ----
+
+constexpr auto TARGET_PROC   = L"ROB RUN.exe";
+constexpr auto TARGET_MODULE = L"GameAssembly.dll";
+
+constexpr ptrdiff_t RVA_WORLD_ENTITIES     = 0x81D0710;  // WorldEntitiesModel static
+constexpr ptrdiff_t RVA_BATTLE_CAMERA      = 0x81CB420;
+constexpr ptrdiff_t RVA_BATTLE_CHAR_SELF   = 0x8196748;  // BattleCharacterModel static (self)
+
+constexpr ptrdiff_t OFF_BATTLE_CHARS       = 0x18;  // WorldEntitiesModel._battleCharacters
+
+constexpr ptrdiff_t OFF_BC_TRANSFORM       = 0x58;
+constexpr ptrdiff_t OFF_BC_IS_DEAD         = 0xF0;
+constexpr ptrdiff_t OFF_BC_NICKNAME        = 0x1C0;
+constexpr ptrdiff_t OFF_BC_PLAYER_BATTLE   = 0x260;
+constexpr ptrdiff_t OFF_BC_DATA            = 0x40;
+
+constexpr ptrdiff_t OFF_TRANSFORM_X        = 0x10;
+constexpr ptrdiff_t OFF_TRANSFORM_Y        = 0x14;
+constexpr ptrdiff_t OFF_TRANSFORM_Z        = 0x18;
+
+constexpr ptrdiff_t OFF_DATA_PRIVATE       = 0x28;
+constexpr ptrdiff_t OFF_PRIVATE_HEALTH     = 0x38;
+constexpr ptrdiff_t OFF_HEALTH_HP          = 0x10;
+constexpr ptrdiff_t OFF_HEALTH_MAX         = 0x20;
+
+constexpr ptrdiff_t OFF_CAM_POS            = 0x10;
+constexpr ptrdiff_t OFF_CAM_FORWARD        = 0x3C;
+constexpr ptrdiff_t OFF_CAM_RIGHT          = 0x48;
+constexpr ptrdiff_t OFF_CAM_UP             = 0x54;
+
+struct Vec3 { float x, y, z; };
+static float dot(Vec3 a, Vec3 b) { return a.x*b.x + a.y*b.y + a.z*b.z; }
+static Vec3 sub(Vec3 a, Vec3 b) { return {a.x-b.x, a.y-b.y, a.z-b.z}; }
+static float len(Vec3 v) { return sqrtf(v.x*v.x + v.y*v.y + v.z*v.z); }
 
 int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int) {
-    bool debug = has_arg(L"--debug");
-    if (debug) init_console();
-    HANDLE proc = attach(TARGET_PROC);
-    auto mod = module_from_peb(proc, TARGET_MODULE);
+    bool debug   = has_arg(L"--debug");
+    bool use_drv = has_arg(L"--driver");
 
-    auto [text_base, text_size] = text_section(proc, mod.base);
-    Pattern pat(SIG);
-    uintptr_t sig_addr = scan(proc, text_base, text_size, pat);
+    init_ini_path();
+    load_settings();
 
-    // resolve RIP-relative lea/mov to get the list pointer
-    int32_t rel = rpm<int32_t>(proc, sig_addr + SIG_RIP_OFFSET);
-    uintptr_t list_ptr = rpm<uintptr_t>(proc, sig_addr + SIG_INSTR_LEN + rel);
+    if (debug) {
+        int argc; auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        const wchar_t* log_path = nullptr;
+        for (int i = 1; i < argc - 1; ++i)
+            if (_wcsicmp(argv[i], L"--log") == 0) { log_path = argv[i + 1]; break; }
+        init_console(log_path);
+        LocalFree(argv);
+    }
 
-    struct Find { DWORD pid; HWND result; };
-    Find f{ GetProcessId(proc), nullptr };
-    EnumWindows([](HWND h, LPARAM lp) -> BOOL {
-        auto& ff = *reinterpret_cast<Find*>(lp);
-        DWORD pid; GetWindowThreadProcessId(h, &pid);
-        if (pid == ff.pid && !GetWindow(h, GW_OWNER) && IsWindowVisible(h))
-            { ff.result = h; return FALSE; }
-        return TRUE;
-    }, (LPARAM)&f);
-    HWND target_wnd = f.result;
-    if (!target_wnd) { MessageBoxW(nullptr, L"Target window not found", L"Error", MB_OK); return 1; }
+    if (debug) {
+        HANDLE tok = nullptr;
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok);
+        TOKEN_ELEVATION elev{};
+        DWORD sz = sizeof(elev);
+        GetTokenInformation(tok, TokenElevation, &elev, sizeof(elev), &sz);
+        printf("[*] elevated=%d\n", elev.TokenIsElevated);
+
+        TOKEN_MANDATORY_LABEL* tml = nullptr;
+        GetTokenInformation(tok, TokenIntegrityLevel, nullptr, 0, &sz);
+        tml = (TOKEN_MANDATORY_LABEL*)malloc(sz);
+        GetTokenInformation(tok, TokenIntegrityLevel, tml, sz, &sz);
+        DWORD il = *GetSidSubAuthority(tml->Label.Sid,
+            *GetSidSubAuthorityCount(tml->Label.Sid) - 1);
+        printf("[*] integrity level=0x%lX (%s)\n", il,
+            il >= 0x4000 ? "system" : il >= 0x3000 ? "high" : il >= 0x2000 ? "medium" : "low");
+        free(tml);
+        CloseHandle(tok);
+        printf("[*] mode=%s  menu_key=0x%X\n", use_drv ? "driver" : "rpm", g_cfg.menu_key);
+    }
+
+    // --- driver mode ---
+    if (use_drv) {
+        g_device = CreateFileW(DRIVER_PATH, GENERIC_READ | GENERIC_WRITE,
+            0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (g_device == INVALID_HANDLE_VALUE) {
+            DWORD err = GetLastError();
+            if (debug) printf("[!] driver device open failed err=%lu\n", err);
+            MessageBoxW(nullptr, L"Driver not loaded", L"Error", MB_OK);
+            return 1;
+        }
+        if (debug) printf("[+] driver device opened\n");
+        try { g_pid = pid_by_name(TARGET_PROC); }
+        catch (const std::exception& e) {
+            if (debug) printf("[!] %s\n", e.what());
+            MessageBoxW(nullptr, L"Game not found", L"Error", MB_OK);
+            CloseHandle(g_device); g_device = nullptr;
+            return 1;
+        }
+        if (debug) printf("[+] target pid=%lu\n", g_pid);
+
+        PROCESS_BASIC_INFORMATION pbi{};
+        HANDLE qh = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, g_pid);
+        if (qh) {
+            NtQueryInformationProcess(qh, ProcessBasicInformation, &pbi, sizeof(pbi), nullptr);
+            CloseHandle(qh);
+        }
+        if (pbi.PebBaseAddress) {
+            uint8_t byte = 0;
+            bool ok = read_mem((uintptr_t)pbi.PebBaseAddress, &byte, 1);
+            if (debug) printf("[*] driver RPM test PEB(0x%p): ok=%d\n",
+                (void*)pbi.PebBaseAddress, ok);
+            if (!ok) {
+                if (debug) printf("[!] driver read failed\n");
+                CloseHandle(g_device); g_device = nullptr;
+                return 1;
+            }
+        }
+    }
+
+    // --- RPM mode ---
+    if (!use_drv) {
+        if (debug) printf("[*] attaching to %ls\n", TARGET_PROC);
+        try { g_proc = attach(TARGET_PROC, g_pid); }
+        catch (const std::exception& e) {
+            if (debug) printf("[!] attach failed: %s\n", e.what());
+            MessageBoxW(nullptr, L"Could not attach", L"Error", MB_OK);
+            return 1;
+        }
+        if (debug) printf("[+] attached pid=%lu\n", g_pid);
+    }
+
+    // --- module resolution ---
+    HANDLE query_handle = use_drv
+        ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, g_pid)
+        : g_proc;
+
+    if (debug) {
+        printf("[*] enumerating modules via PEB walk...\n");
+        enumerate_peb_modules(query_handle);
+    }
+
+    Module mod;
+    try { mod = module_from_peb(query_handle, TARGET_MODULE); }
+    catch (const std::exception& e) {
+        if (debug) printf("[!] %s\n", e.what());
+        return 1;
+    }
+    if (use_drv && query_handle) CloseHandle(query_handle);
+    if (debug) printf("[+] module base=0x%llX  size=0x%X\n",
+        (unsigned long long)mod.base, (unsigned)mod.size);
+
+    // --- chain probe mode ---
+    if (has_arg(L"--chain")) {
+        uintptr_t ga = mod.base;
+        printf("=== CHAIN PROBE ===\n");
+        printf("ga=%016llX  mod_size=0x%X\n\n",
+            (unsigned long long)ga, (unsigned)mod.size);
+
+        auto read_cstr = [&](uintptr_t addr, char* out, int maxlen) -> bool {
+            memset(out, 0, maxlen);
+            if (addr < 0x10000 || addr > 0x7FFFFFFFFFFF) return false;
+            char buf[128]{};
+            if (!read_mem(addr, buf, 127)) return false;
+            for (int i = 0; i < maxlen - 1 && i < 127; ++i) {
+                if (buf[i] == 0) break;
+                if (buf[i] < 0x20 || buf[i] > 0x7E) { out[0] = 0; return false; }
+                out[i] = buf[i];
+            }
+            return out[0] != 0;
+        };
+
+        // resolve name from klass or vtable
+        // in IL2CPP, obj+0x00 may be vtable (in module) or klass (on heap)
+        // vtable+0x00 → klass; klass+0x10 → name_ptr → ASCII
+        auto resolve_name = [&](uintptr_t first_qw, char* out, int maxlen) {
+            memset(out, 0, maxlen);
+            if (!first_qw || first_qw < 0x10000 || first_qw > 0x7FFFFFFFFFFF) return;
+            // try direct: first_qw+0x10 → name_ptr
+            uintptr_t np = rpm<uintptr_t>(first_qw + 0x10);
+            if (read_cstr(np, out, maxlen)) return;
+            // try vtable: first_qw+0x00 → klass → klass+0x10 → name
+            uintptr_t klass = rpm<uintptr_t>(first_qw);
+            if (klass > 0x10000 && klass < 0x7FFFFFFFFFFF) {
+                np = rpm<uintptr_t>(klass + 0x10);
+                if (read_cstr(np, out, maxlen)) return;
+            }
+            // try klass+0x08, klass+0x18 (version compat)
+            for (int off : {0x08, 0x18, 0x48}) {
+                np = rpm<uintptr_t>(first_qw + off);
+                if (read_cstr(np, out, maxlen)) return;
+                if (klass) {
+                    np = rpm<uintptr_t>(klass + off);
+                    if (read_cstr(np, out, maxlen)) return;
+                }
+            }
+        };
+
+        // Step 1: dump self object structure
+        {
+            constexpr ptrdiff_t SELF_RVA = 0x8196748;
+            uintptr_t self_ptr = rpm<uintptr_t>(ga + SELF_RVA);
+            printf("[1] self rva=0x%llX  ptr=%016llX\n",
+                (unsigned long long)SELF_RVA, (unsigned long long)self_ptr);
+            if (!self_ptr) { printf("[!] null self\n"); goto chain_done; }
+
+            // dump first 8 qwords of self
+            printf("    raw self object:\n");
+            for (int i = 0; i < 8; ++i) {
+                uintptr_t v = rpm<uintptr_t>(self_ptr + i * 8);
+                printf("    +0x%02X = %016llX", i * 8, (unsigned long long)v);
+                if (i == 0) printf("  (klass/vtable)");
+                if (i == 1) printf("  (monitor)");
+                printf("\n");
+            }
+
+            uintptr_t first_qw = rpm<uintptr_t>(self_ptr);
+            char sname[128]{};
+            resolve_name(first_qw, sname, 128);
+            printf("    resolved name=\"%s\"\n", sname);
+
+            // dump raw qwords at klass/vtable pointer
+            printf("\n    raw klass/vtable at %016llX:\n", (unsigned long long)first_qw);
+            if (first_qw > 0x10000 && first_qw < 0x7FFFFFFFFFFF) {
+                for (int i = 0; i < 12; ++i) {
+                    uintptr_t v = rpm<uintptr_t>(first_qw + i * 8);
+                    printf("    +0x%02X = %016llX", i * 8, (unsigned long long)v);
+                    // annotate heap ptrs
+                    if (v > 0x10000 && v < 0x7FFFFFFFFFFF) {
+                        char s[128]{};
+                        read_cstr(v, s, 128);
+                        if (s[0]) printf("  -> \"%s\"", s);
+                    }
+                    printf("\n");
+                }
+            }
+
+            // Step 2: check key offsets from dump
+            printf("\n[2] BattleCharacterModel field checks:\n");
+            struct { ptrdiff_t off; const char* name; } fields[] = {
+                {0x10, "PrivateModel"}, {0x38, "Id (int32)"},
+                {0x40, "Data"}, {0x58, "ITransformModel"},
+                {0x60, "ReplicatedTransform"}, {0xF0, "IsDead"},
+                {0x1C0, "Nickname/IPrimitiveModel"}, {0x260, "PlayerBattleModel"},
+            };
+            for (auto& f : fields) {
+                uintptr_t v = rpm<uintptr_t>(self_ptr + f.off);
+                printf("    +0x%03llX %-24s = %016llX",
+                    (long long)f.off, f.name, (unsigned long long)v);
+                if (f.off == 0x38) {
+                    printf("  (as int32: %d)", (int32_t)(v & 0xFFFFFFFF));
+                } else if (v > 0x10000 && v < 0x7FFFFFFFFFFF) {
+                    char n[128]{};
+                    resolve_name(rpm<uintptr_t>(v), n, 128);
+                    if (n[0]) printf("  cls=\"%s\"", n);
+                }
+                printf("\n");
+            }
+
+            // Step 3: read transform to validate
+            uintptr_t tf = rpm<uintptr_t>(self_ptr + 0x58);
+            if (tf) {
+                float x = rpm<float>(tf + 0x10);
+                float y = rpm<float>(tf + 0x14);
+                float z = rpm<float>(tf + 0x18);
+                printf("\n[3] transform=%016llX  pos=(%.2f, %.2f, %.2f)\n",
+                    (unsigned long long)tf, x, y, z);
+            }
+
+            // Step 4: read camera
+            constexpr ptrdiff_t CAM_RVA = 0x81CB420;
+            uintptr_t cam = rpm<uintptr_t>(ga + CAM_RVA);
+            if (cam) {
+                float cx = rpm<float>(cam + 0x10);
+                float cy = rpm<float>(cam + 0x14);
+                float cz = rpm<float>(cam + 0x18);
+                printf("[4] camera=%016llX  pos=(%.2f, %.2f, %.2f)\n",
+                    (unsigned long long)cam, cx, cy, cz);
+            }
+
+            // Step 5: try +0x1C0 as Il2CppString
+            uintptr_t nick = rpm<uintptr_t>(self_ptr + 0x1C0);
+            if (nick) {
+                printf("\n[5] +0x1C0 raw qwords:\n");
+                for (int i = 0; i < 4; ++i) {
+                    uintptr_t v = rpm<uintptr_t>(nick + i * 8);
+                    printf("    +0x%02X = %016llX\n", i * 8, (unsigned long long)v);
+                }
+                // try as IPrimitiveModel<string>: value might be at +0x10 or +0x18
+                for (int voff : {0x10, 0x18, 0x20}) {
+                    uintptr_t sp = rpm<uintptr_t>(nick + voff);
+                    if (sp > 0x10000 && sp < 0x7FFFFFFFFFFF) {
+                        int32_t slen = rpm<int32_t>(sp + 0x10);
+                        if (slen > 0 && slen < 64) {
+                            wchar_t wbuf[64]{};
+                            read_mem(sp + 0x14, wbuf, slen * 2);
+                            char nbuf[128]{};
+                            WideCharToMultiByte(CP_UTF8, 0, wbuf, slen, nbuf, 127, nullptr, nullptr);
+                            printf("    +0x%02X -> str_ptr=%016llX  len=%d  str=\"%s\"\n",
+                                voff, (unsigned long long)sp, slen, nbuf);
+                        }
+                    }
+                }
+            }
+        }
+
+    chain_done:
+        printf("=== END CHAIN ===\n");
+        fflush(stdout);
+        if (g_device) { CloseHandle(g_device); g_device = nullptr; }
+        return 0;
+    }
+
+    // --- probe mode ---
+    ptrdiff_t probe_rva = get_probe_rva();
+    if (probe_rva >= 0) {
+        uintptr_t ga = mod.base;
+        // script.json uses imageBase 0x180000000, convert
+        if (probe_rva >= 0x80000000LL)
+            probe_rva -= 0x80000000LL;
+        printf("=== PROBE rva=0x%llX  ga=0x%llX  mod_size=0x%X ===\n",
+            (unsigned long long)probe_rva, (unsigned long long)ga,
+            (unsigned)mod.size);
+        if ((uint64_t)probe_rva >= mod.size) {
+            printf("[!] rva 0x%llX >= module size 0x%X, aborting\n",
+                (unsigned long long)probe_rva, (unsigned)mod.size);
+            fflush(stdout);
+            if (g_device) { CloseHandle(g_device); g_device = nullptr; }
+            return 1;
+        }
+
+        uint8_t raw[8]{};
+        bool ok = read_mem(ga + probe_rva, raw, 8);
+        uint64_t ti = 0;
+        if (ok) memcpy(&ti, raw, 8);
+        printf("*(ga+rva) = %016llX  bytes=%d  ok=%d\n",
+            (unsigned long long)ti, ok ? 8 : 0, ok);
+
+        if (ti && ok) {
+            int offsets[] = {0x08, 0x10, 0x18};
+            for (int off : offsets) {
+                uint8_t pbuf[8]{};
+                bool rok = read_mem(ti + off, pbuf, 8);
+                uint64_t ptr = 0;
+                if (rok) memcpy(&ptr, pbuf, 8);
+
+                char str[65]{};
+                int slen = 0;
+                if (ptr > 0x10000 && ptr < 0x7FFFFFFFFFFF) {
+                    uint8_t sbuf[64]{};
+                    bool sok = read_mem(ptr, sbuf, 64);
+                    if (sok) {
+                        for (int c = 0; c < 64; ++c) {
+                            if (sbuf[c] == 0) break;
+                            if (sbuf[c] < 0x20 || sbuf[c] > 0x7E) {
+                                str[0] = 0; slen = 0; break;
+                            }
+                            str[c] = (char)sbuf[c];
+                            slen = c + 1;
+                        }
+                    }
+                }
+                printf("+0x%02X  ptr=%016llX  str=\"%s\"  len=%d\n",
+                    off, (unsigned long long)ptr, str, slen);
+            }
+        }
+
+        printf("=== END PROBE ===\n");
+        fflush(stdout);
+        if (g_device) { CloseHandle(g_device); g_device = nullptr; }
+        return 0;
+    }
+
+    // --- Static RVA validator ---
+    uintptr_t base = mod.base;
+    uintptr_t mod_end = base + mod.size;
+    auto plausible = [](uintptr_t p) {
+        return p > 0x10000 && p < 0x7FFFFFFFFFFF && (p & 0x3) == 0;
+    };
+    auto validate_static = [&](const char* name, ptrdiff_t rva) -> bool {
+        uintptr_t ptr = rpm<uintptr_t>(base + rva);
+        if (!plausible(ptr)) {
+            printf("  %-24s RVA=0x%08llX  val=%016llX  BAD (not a pointer)\n",
+                name, (unsigned long long)rva, (unsigned long long)ptr);
+            return false;
+        }
+        uint64_t cls = rpm<uint64_t>(ptr);
+        bool in_mod = cls >= base && cls < mod_end;
+        printf("  %-24s RVA=0x%08llX  val=%016llX  cls=%016llX  %s\n",
+            name, (unsigned long long)rva, (unsigned long long)ptr,
+            (unsigned long long)cls, in_mod ? "GOOD" : "BAD (cls out of module)");
+        return in_mod;
+    };
+
+    bool rva_entities_ok = false, rva_camera_ok = false, rva_self_ok = false;
+    printf("\n=== STATIC RVA VALIDATION ===\n");
+    printf("[i] module: %016llX..%016llX\n",
+        (unsigned long long)base, (unsigned long long)mod_end);
+    rva_entities_ok = validate_static("WorldEntitiesModel", RVA_WORLD_ENTITIES);
+    rva_camera_ok   = validate_static("BattleCameraModel",  RVA_BATTLE_CAMERA);
+    rva_self_ok     = validate_static("BattleCharSelf",     RVA_BATTLE_CHAR_SELF);
+    printf("===\n\n");
+
+    // --- self-object probe ---
+    if (rva_self_ok) {
+        uintptr_t self_ptr = rpm<uintptr_t>(base + RVA_BATTLE_CHAR_SELF);
+        int32_t id_val = rpm<int32_t>(self_ptr + 0x38);
+        uintptr_t nick_ptr = rpm<uintptr_t>(self_ptr + 0x1C0);
+        printf("=== SELF-OBJECT PROBE ===\n");
+        printf("  self_ptr   = %016llX\n", (unsigned long long)self_ptr);
+        printf("  +0x38 (Id) = %d  (expect small int)\n", id_val);
+        printf("  +0x1C0 (Nickname ptr) = %016llX", (unsigned long long)nick_ptr);
+        if (plausible(nick_ptr)) {
+            char nick[64]{};
+            uintptr_t str_buf = nick_ptr + 0x14;
+            for (int i = 0; i < 31; ++i) {
+                uint16_t ch = rpm<uint16_t>(str_buf + i * 2);
+                if (!ch) break;
+                nick[i] = (ch < 128) ? (char)ch : '?';
+            }
+            printf("  str=\"%s\"", nick);
+        } else {
+            printf("  BAD (not a pointer)");
+        }
+        printf("\n===\n\n");
+    }
+    fflush(stdout);
+
+    // --- resolved RVA (updated by fresh Cpp2IL dump) ---
+    ptrdiff_t resolved_entities_rva = RVA_WORLD_ENTITIES;
+
+    if (!rva_entities_ok) {
+        printf("[!] entity draw disabled — no valid WorldEntitiesModel RVA\n");
+        fflush(stdout);
+    }
+
+    // --- .data shape scanner for WorldEntitiesModel ---
+    if (debug) {
+        printf("\n=== .DATA SHAPE SCANNER ===\n");
+
+        IMAGE_DOS_HEADER dos{};
+        read_mem(base, &dos, sizeof(dos));
+        IMAGE_NT_HEADERS64 nt{};
+        read_mem(base + dos.e_lfanew, &nt, sizeof(nt));
+
+        uintptr_t sec_tbl = base + dos.e_lfanew + sizeof(IMAGE_NT_HEADERS64);
+        uintptr_t data_rva = 0;
+        uint32_t  data_sz  = 0;
+        for (WORD s = 0; s < nt.FileHeader.NumberOfSections; ++s) {
+            IMAGE_SECTION_HEADER sh{};
+            read_mem(sec_tbl + s * sizeof(sh), &sh, sizeof(sh));
+            if (memcmp(sh.Name, ".data", 5) == 0) {
+                data_rva = sh.VirtualAddress;
+                data_sz  = sh.Misc.VirtualSize;
+                break;
+            }
+        }
+
+        if (!data_rva) {
+            printf("[!] .data section not found\n");
+        } else {
+            printf("[+] .data RVA=0x%llX  size=0x%X\n",
+                (unsigned long long)data_rva, data_sz);
+
+            constexpr uintptr_t HEAP_LO = 0x0000010000000000ULL;
+            constexpr uintptr_t HEAP_HI = 0x00007FFFFFFFFFFFULL;
+
+            auto read_cstr = [&](uintptr_t addr, char* out,
+                                 int maxlen) -> bool {
+                memset(out, 0, maxlen);
+                if (addr < 0x10000 || addr > HEAP_HI) return false;
+                char buf[128]{};
+                if (!read_mem(addr, buf, 127)) return false;
+                for (int i = 0; i < maxlen - 1 && i < 127; ++i) {
+                    if (buf[i] == 0) break;
+                    if (buf[i] < 0x20 || buf[i] > 0x7E) {
+                        out[0] = 0; return false;
+                    }
+                    out[i] = buf[i];
+                }
+                return out[0] != 0;
+            };
+
+            // --- resolve WEM class pointer from TypeInfo ---
+            constexpr ptrdiff_t TI_WEM_RAW = 0x8247188;
+            ptrdiff_t ti_rva = TI_WEM_RAW;
+            if (ti_rva >= 0x80000000LL) ti_rva -= 0x80000000LL;
+
+            uintptr_t wem_cls = rpm<uintptr_t>(base + ti_rva);
+            printf("\n[WEM] TypeInfo RVA=0x%llX  cls=%016llX\n",
+                (unsigned long long)ti_rva,
+                (unsigned long long)wem_cls);
+
+            // verify name at cls+0x10
+            if (wem_cls) {
+                uintptr_t np = rpm<uintptr_t>(wem_cls + 0x10);
+                char wn[128]{};
+                read_cstr(np, wn, 128);
+                printf("[WEM] *(cls+0x10)=%016llX -> \"%s\"\n",
+                    (unsigned long long)np, wn);
+                if (!strstr(wn, "WorldEntitiesModel")) {
+                    printf("[!] name mismatch, aborting scan\n");
+                    wem_cls = 0;
+                } else {
+                    printf("[+] CONFIRMED WorldEntitiesModel"
+                           " class=%016llX\n",
+                        (unsigned long long)wem_cls);
+                }
+            }
+            fflush(stdout);
+
+            // --- scan .data for static slot by class match ---
+            if (wem_cls) {
+                printf("\n=== CLASS-MATCH SCAN ===\n");
+
+                constexpr size_t CHUNK = 1 << 20;
+                auto* cbuf = (uint8_t*)malloc(CHUNK);
+                int found = 0;
+
+                for (size_t off = 0; off < data_sz; off += CHUNK) {
+                    size_t rsz = data_sz - off;
+                    if (rsz > CHUNK) rsz = CHUNK;
+                    if (!read_mem(base + data_rva + off, cbuf, rsz))
+                        continue;
+
+                    size_t nqw = rsz / 8;
+                    auto* qw = (uint64_t*)cbuf;
+                    for (size_t q = 0; q < nqw; ++q) {
+                        uintptr_t v = qw[q];
+                        if (v < HEAP_LO || v > HEAP_HI) continue;
+                        uint64_t obj_cls = rpm<uint64_t>(v);
+                        if (obj_cls != wem_cls) continue;
+
+                        ptrdiff_t slot =
+                            (ptrdiff_t)(data_rva + off + q * 8);
+
+                        // v+0x18 = _battleCharacters (Dictionary)
+                        uintptr_t dict = rpm<uintptr_t>(v + 0x18);
+                        int32_t dcnt18 = 0, dcnt20 = 0;
+                        bool heap_ok = dict >= HEAP_LO
+                                       && dict <= HEAP_HI;
+                        if (heap_ok) {
+                            dcnt18 = rpm<int32_t>(dict + 0x18);
+                            dcnt20 = rpm<int32_t>(dict + 0x20);
+                        }
+
+                        bool valid = heap_ok
+                            && ((dcnt18 >= 1 && dcnt18 <= 512)
+                             || (dcnt20 >= 1 && dcnt20 <= 512));
+
+                        printf("[MATCH] rva=0x%08llX  v=%016llX"
+                               "  dict=%016llX  cnt@18=%d  cnt@20=%d"
+                               "  %s\n",
+                            (unsigned long long)slot,
+                            (unsigned long long)v,
+                            (unsigned long long)dict,
+                            dcnt18, dcnt20,
+                            valid ? "VALID" : "rejected");
+
+                        if (valid) {
+                            resolved_entities_rva = slot;
+                            rva_entities_ok = true;
+                            ++found;
+                        }
+                    }
+                }
+
+                free(cbuf);
+                printf("[scan] found %d valid static slots\n",
+                    found);
+                if (rva_entities_ok)
+                    printf("[+] ADOPTED rva=0x%08llX\n",
+                        (unsigned long long)resolved_entities_rva);
+            } else {
+                printf("[!] WEM class not confirmed,"
+                       " skipping scan\n");
+            }
+
+            printf("===\n\n");
+            fflush(stdout);
+        }
+    }
+
+    // --- find target window ---
+    HWND target_wnd = nullptr;
+    {
+        struct Find { DWORD pid; HWND wnd; };
+        Find f{ g_pid, nullptr };
+        EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+            auto& ff = *reinterpret_cast<Find*>(lp);
+            DWORD p; GetWindowThreadProcessId(h, &p);
+            if (p == ff.pid && !GetWindow(h, GW_OWNER) && IsWindowVisible(h))
+                { ff.wnd = h; return FALSE; }
+            return TRUE;
+        }, (LPARAM)&f);
+        target_wnd = f.wnd;
+    }
+
+    if (!target_wnd) {
+        if (debug) printf("[!] target window not found\n");
+        MessageBoxW(nullptr, L"Target window not found", L"Error", MB_OK);
+        return 1;
+    }
+    if (debug) printf("[+] target hwnd=0x%p\n", (void*)target_wnd);
 
     Overlay ov;
     ov.init(target_wnd, hinst);
+    if (debug) printf("[+] init done\n");
 
-    RECT rc; GetClientRect(target_wnd, &rc);
-    float sw = (float)rc.right, sh = (float)rc.bottom;
-
+    bool key_was_down = false;
+    int frame_num = 0;
     while (!(GetAsyncKeyState(VK_END) & 0x8000)) {
         MSG msg;
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) goto done;
             DispatchMessageW(&msg);
         }
+        if (!IsWindow(target_wnd)) break;
+
+        // Configurable menu key toggle
+        bool key_down = (GetAsyncKeyState(g_cfg.menu_key) & 0x8000) != 0;
+        if (key_down && !key_was_down) {
+            ov.toggle_menu();
+            if (debug) printf("[*] menu %s\n", ov.menu_open ? "opened" : "closed");
+        }
+        key_was_down = key_down;
 
         ov.sync_position();
-        GetClientRect(target_wnd, &rc);
-        sw = (float)rc.right; sh = (float)rc.bottom;
+        RECT rc; GetClientRect(target_wnd, &rc);
+        float sw = (float)rc.right, sh = (float)rc.bottom;
+        if (sw < 1 || sh < 1) { Sleep(16); continue; }
 
-        auto vp = read_view_proj(proc, mod.base + VIEW_OFFSET, mod.base + PROJ_OFFSET);
-        auto positions = read_entity_positions(proc, list_ptr, COUNT_OFFSET, ARRAY_OFFSET, POS_OFFSET);
-
-        ov.begin_frame();
-        for (size_t i = 0; i < positions.size(); ++i) {
-            if (auto s = world_to_screen(positions[i], vp, sw, sh)) {
-                wchar_t buf[32];
-                swprintf_s(buf, L"[%zu]", i);
-                ov.draw_label(s->x, s->y, buf);
+        // Read-only gate: walk chain, validate every hop before drawing
+        bool chain_valid = false;
+        uintptr_t ent_model = 0, dict = 0, entries_arr = 0;
+        int32_t dict_count = 0;
+        if (rva_entities_ok) {
+            ent_model = rpm<uintptr_t>(base + resolved_entities_rva);
+            if (ent_model && plausible(ent_model)) {
+                dict = rpm<uintptr_t>(ent_model + OFF_BATTLE_CHARS);
+                if (dict && plausible(dict)) {
+                    entries_arr = rpm<uintptr_t>(dict + 0x18);
+                    dict_count  = rpm<int32_t>(dict + 0x20);
+                    if (entries_arr && plausible(entries_arr) &&
+                        dict_count > 0 && dict_count <= 512)
+                        chain_valid = true;
+                    else
+                        dict_count = 0;
+                }
             }
         }
+
+        // Read camera — skip if RVA is stale
+        uintptr_t cam = rva_camera_ok ? rpm<uintptr_t>(base + RVA_BATTLE_CAMERA) : 0;
+        Vec3 cam_pos{}, cam_fwd{}, cam_right{}, cam_up{};
+        if (cam) {
+            cam_pos   = rpm<Vec3>(cam + OFF_CAM_POS);
+            cam_fwd   = rpm<Vec3>(cam + OFF_CAM_FORWARD);
+            cam_right = rpm<Vec3>(cam + OFF_CAM_RIGHT);
+            cam_up    = rpm<Vec3>(cam + OFF_CAM_UP);
+        }
+        float fov_y = 60.f * 3.14159265f / 180.f;
+        float half_w = sw * 0.5f;
+        float half_h = sh * 0.5f;
+        float tan_half_fov = tanf(fov_y * 0.5f);
+
+        ov.begin_frame();
+        auto* dl = ImGui::GetWindowDrawList();
+
+        // Watermark — always drawn
+        char status[128];
+        snprintf(status, sizeof(status), "chars=%d | %s%s",
+            dict_count, ov.menu_open ? "MENU" : "RUN",
+            chain_valid ? "" : " | STALE");
+        dl->AddText({10, 10}, IM_COL32(0, 255, 0, 255), status);
+
+        // Menu — only when open
+        if (ov.menu_open)
+            draw_menu();
+
+        // ESP — gated on chain validation
+        if (g_cfg.esp && chain_valid && cam && dict_count > 0) {
+            for (int32_t i = 0; i < dict_count; ++i) {
+                uintptr_t entry = entries_arr + 0x20 + (uintptr_t)i * 0x18;
+                int32_t hash = rpm<int32_t>(entry);
+                if (hash < 0) continue;
+                uintptr_t bc = rpm<uintptr_t>(entry + 0x10);
+                if (!bc || !plausible(bc)) continue;
+
+                bool is_dead = rpm<uint8_t>(bc + OFF_BC_IS_DEAD) != 0;
+                if (is_dead && !g_cfg.dead) continue;
+
+                uintptr_t tf = rpm<uintptr_t>(bc + OFF_BC_TRANSFORM);
+                if (!tf) continue;
+
+                Vec3 pos;
+                pos.x = rpm<float>(tf + OFF_TRANSFORM_X);
+                pos.y = rpm<float>(tf + OFF_TRANSFORM_Y);
+                pos.z = rpm<float>(tf + OFF_TRANSFORM_Z);
+
+                Vec3 d = sub(pos, cam_pos);
+                float z = dot(d, cam_fwd);
+                if (z < 0.01f) continue;
+
+                float dist = len(d);
+                if (dist > g_cfg.max_dist) continue;
+
+                float x = dot(d, cam_right);
+                float y = dot(d, cam_up);
+                float sx = half_w + (x / z) * half_w / tan_half_fov;
+                float sy = half_h - (y / z) * half_h / tan_half_fov;
+
+                bool is_player = rpm<uintptr_t>(bc + OFF_BC_PLAYER_BATTLE) != 0;
+                ImU32 color = is_dead ? IM_COL32(128, 128, 128, 200)
+                    : is_player && g_cfg.team_colors ? IM_COL32(255, 50, 50, 255)
+                    : IM_COL32(255, 200, 50, 255);
+
+                float box_h = (200.f / z) * (half_h / tan_half_fov);
+                float box_w = box_h * 0.4f;
+
+                if (g_cfg.box) {
+                    dl->AddRect(
+                        {sx - box_w * 0.5f, sy - box_h},
+                        {sx + box_w * 0.5f, sy},
+                        color, 0.f, 0, 1.5f);
+                }
+
+                if (g_cfg.snapline) {
+                    dl->AddLine({half_w, sh}, {sx, sy}, color, 1.f);
+                }
+
+                float text_y = sy - box_h - 2.f;
+
+                if (g_cfg.names) {
+                    uintptr_t prim = rpm<uintptr_t>(bc + OFF_BC_NICKNAME);
+                    if (prim && plausible(prim)) {
+                        uintptr_t str = rpm<uintptr_t>(prim + 0x10);
+                        if (str && plausible(str)) {
+                            int32_t nl = rpm<int32_t>(str + 0x10);
+                            if (nl > 0 && nl < 64) {
+                                char name_utf8[128]{};
+                                wchar_t name_w[64]{};
+                                read_mem(str + 0x14, name_w, nl * 2);
+                                WideCharToMultiByte(CP_UTF8, 0, name_w, nl, name_utf8, 127, nullptr, nullptr);
+                                dl->AddText({sx - box_w * 0.5f, text_y}, color, name_utf8);
+                                text_y -= 14.f;
+                            }
+                        }
+                    }
+                }
+
+                if (g_cfg.health) {
+                    uintptr_t data = rpm<uintptr_t>(bc + OFF_BC_DATA);
+                    if (data) {
+                        uintptr_t priv = rpm<uintptr_t>(data + OFF_DATA_PRIVATE);
+                        if (priv) {
+                            uintptr_t hm = rpm<uintptr_t>(priv + OFF_PRIVATE_HEALTH);
+                            if (hm) {
+                                float hp  = rpm<float>(hm + OFF_HEALTH_HP);
+                                float max = rpm<float>(hm + OFF_HEALTH_MAX);
+                                if (max > 0.f) {
+                                    float frac = hp / max;
+                                    if (frac < 0.f) frac = 0.f;
+                                    if (frac > 1.f) frac = 1.f;
+                                    float bar_w = box_w;
+                                    float bar_h = 3.f;
+                                    float bx = sx - bar_w * 0.5f;
+                                    float by = sy + 2.f;
+                                    dl->AddRectFilled({bx, by}, {bx + bar_w, by + bar_h},
+                                        IM_COL32(0, 0, 0, 180));
+                                    ImU32 hp_col = frac > 0.5f ? IM_COL32(0, 255, 0, 255)
+                                        : frac > 0.25f ? IM_COL32(255, 200, 0, 255)
+                                        : IM_COL32(255, 0, 0, 255);
+                                    dl->AddRectFilled({bx, by}, {bx + bar_w * frac, by + bar_h}, hp_col);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (debug && frame_num == 0 && i < 3) {
+                    printf("[ent] [%d] sx=%.0f sy=%.0f dist=%.0f dead=%d player=%d\n",
+                        i, sx, sy, dist, is_dead, is_player);
+                }
+            }
+        }
+
+        if (debug && frame_num % 300 == 0) {
+            printf("[*] frame %d  gate=%d  chars=%d  wem=0x%llX  dict=0x%llX  cam=0x%llX\n",
+                frame_num, chain_valid, dict_count,
+                (unsigned long long)ent_model, (unsigned long long)dict,
+                (unsigned long long)cam);
+            if (chain_valid && dict_count > 0) {
+                uintptr_t e0 = entries_arr + 0x20;
+                uintptr_t bc0 = rpm<uintptr_t>(e0 + 0x10);
+                if (bc0 && plausible(bc0)) {
+                    uintptr_t tf = rpm<uintptr_t>(bc0 + OFF_BC_TRANSFORM);
+                    if (tf) {
+                        float px = rpm<float>(tf + OFF_TRANSFORM_X);
+                        float py = rpm<float>(tf + OFF_TRANSFORM_Y);
+                        float pz = rpm<float>(tf + OFF_TRANSFORM_Z);
+                        printf("[gate] ent[0]=(%.1f, %.1f, %.1f)\n", px, py, pz);
+                    }
+                }
+            }
+            fflush(stdout);
+        }
+
         ov.end_frame();
+        frame_num++;
         Sleep(1);
     }
+
 done:
-    CloseHandle(proc);
+    save_settings();
+    if (debug) printf("[*] exiting\n");
+    ov.shutdown();
+    if (g_proc)   CloseHandle(g_proc);
+    if (g_device) CloseHandle(g_device);
     return 0;
 }

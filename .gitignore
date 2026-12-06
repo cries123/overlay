@@ -1,3 +1,7 @@
 build/
 *.user
 .vs/
+*.sys
+debug.log
+modules.txt
+dump_modules.ps1
