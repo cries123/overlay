@@ -48,6 +48,7 @@ typedef struct _EXEC_REQUEST {
     ULONG     ProcessId;
     ULONG     StubSize;
     ULONG     OutputSize;
+    ULONG     EntryOffset;
 } EXEC_REQUEST;
 
 static PDEVICE_OBJECT g_DeviceObject = NULL;
@@ -156,6 +157,8 @@ static NTSTATUS HandleExecStub(PIRP Irp, PIO_STACK_LOCATION Stack, PULONG_PTR By
         return STATUS_INVALID_PARAMETER;
     if (req->OutputSize == 0 || req->OutputSize > OUTPUT_MAX)
         return STATUS_INVALID_PARAMETER;
+    if (req->EntryOffset >= req->StubSize)
+        return STATUS_INVALID_PARAMETER;
     if (inLen < sizeof(EXEC_REQUEST) + req->StubSize)
         return STATUS_BUFFER_TOO_SMALL;
     if (outLen < req->OutputSize)
@@ -248,7 +251,7 @@ static NTSTATUS HandleExecStub(PIRP Irp, PIO_STACK_LOCATION Stack, PULONG_PTR By
             __writecr4(cr4 & ~((1ULL << 20) | (1ULL << 21)));
 
         __try {
-            ((STUB_FN)(ULONG_PTR)stubVa)(outVa, outputSize);
+            ((STUB_FN)((ULONG_PTR)stubVa + req->EntryOffset))(outVa, outputSize);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             status = GetExceptionCode();
         }

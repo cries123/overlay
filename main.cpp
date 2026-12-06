@@ -176,7 +176,13 @@ static bool resolve_live_pointers(uintptr_t ga_base, bool dbg) {
         if (dbg) printf("[!] STUB section missing or too small (%zu)\n", blob_size);
         return false;
     }
-    if (!exec_stub(blob, (ULONG)blob_size, &ctx, sizeof(ctx))) {
+    uint32_t entry_off = (uint32_t)((const char*)&stub_entry - (const char*)blob);
+    if (entry_off >= blob_size) {
+        if (dbg) printf("[!] stub_entry outside STUB section (off=%u, size=%zu)\n",
+                        entry_off, blob_size);
+        return false;
+    }
+    if (!exec_stub(blob, (ULONG)blob_size, entry_off, &ctx, sizeof(ctx))) {
         if (dbg) printf("[!] exec_stub IOCTL failed\n");
         return false;
     }

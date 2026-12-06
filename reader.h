@@ -28,6 +28,7 @@ typedef struct _EXEC_REQUEST {
     ULONG     ProcessId;
     ULONG     StubSize;
     ULONG     OutputSize;
+    ULONG     EntryOffset;
 } EXEC_REQUEST;
 
 inline HANDLE g_proc   = nullptr;
@@ -76,13 +77,15 @@ inline bool write_mem(uintptr_t addr, const void* buf, size_t size) {
 }
 
 inline bool exec_stub(const void* stub, ULONG stubSize,
+                      ULONG entryOffset,
                       void* output, ULONG outputSize) {
     if (!g_device) return false;
     std::vector<uint8_t> pkt(sizeof(EXEC_REQUEST) + stubSize + outputSize);
     auto* req = (EXEC_REQUEST*)pkt.data();
-    req->ProcessId  = g_pid;
-    req->StubSize   = stubSize;
-    req->OutputSize = outputSize;
+    req->ProcessId   = g_pid;
+    req->StubSize    = stubSize;
+    req->OutputSize  = outputSize;
+    req->EntryOffset = entryOffset;
     memcpy(pkt.data() + sizeof(EXEC_REQUEST), stub, stubSize);
     memcpy(pkt.data() + sizeof(EXEC_REQUEST) + stubSize, output, outputSize);
     DWORD out = 0;
