@@ -1,4 +1,5 @@
 #include "overlay.h"
+#include "stub.h"
 #include <cstdio>
 #include <cmath>
 #include <io.h>
@@ -123,9 +124,9 @@ static void draw_menu() {
 constexpr auto TARGET_PROC   = L"ROB RUN.exe";
 constexpr auto TARGET_MODULE = L"GameAssembly.dll";
 
-constexpr ptrdiff_t RVA_WORLD_ENTITIES     = 0x81D0710;  // WorldEntitiesModel static
-constexpr ptrdiff_t RVA_BATTLE_CAMERA      = 0x81CB420;
-constexpr ptrdiff_t RVA_BATTLE_CHAR_SELF   = 0x8196748;  // BattleCharacterModel static (self)
+constexpr ptrdiff_t RVA_WORLD_ENTITIES     = 0x81D0710;  // stale — debug/chain probe only
+constexpr ptrdiff_t RVA_BATTLE_CAMERA      = 0x81CB420;  // stale — debug/chain probe only
+constexpr ptrdiff_t RVA_BATTLE_CHAR_SELF   = 0x8196748;  // stale — debug/chain probe only
 
 constexpr ptrdiff_t OFF_BATTLE_CHARS       = 0x18;  // WorldEntitiesModel._battleCharacters
 
@@ -153,6 +154,51 @@ struct Vec3 { float x, y, z; };
 static float dot(Vec3 a, Vec3 b) { return a.x*b.x + a.y*b.y + a.z*b.z; }
 static Vec3 sub(Vec3 a, Vec3 b) { return {a.x-b.x, a.y-b.y, a.z-b.z}; }
 static float len(Vec3 v) { return sqrtf(v.x*v.x + v.y*v.y + v.z*v.z); }
+
+static stub_ctx g_live{};
+static bool g_live_valid = false;
+
+static bool resolve_live_pointers(uintptr_t ga_base, bool dbg) {
+    stub_ctx ctx{};
+    ctx.ga_base                = ga_base;
+    ctx.fn_domain_get          = ga_base + 0x006FDE20;
+    ctx.fn_thread_attach       = ga_base + 0x006FEB20;
+    ctx.fn_domain_get_assemblies = ga_base + 0x006FDE30;
+    ctx.fn_assembly_get_image  = ga_base + 0x006FDA80;
+    ctx.fn_class_from_name     = ga_base + 0x006FDAE0;
+    ctx.fn_class_get_type      = ga_base + 0x00635880;
+    ctx.fn_type_get_object     = ga_base + 0x006FED30;
+    ctx.fn_find_any            = ga_base + 0x062FB080;
+
+    const void* blob = nullptr;
+    size_t blob_size = 0;
+    if (!find_stub_section(&blob, &blob_size) || blob_size < 0x200) {
+        if (dbg) printf("[!] STUB section missing or too small (%zu)\n", blob_size);
+        return false;
+    }
+    if (!exec_stub(blob, (ULONG)blob_size, &ctx, sizeof(ctx))) {
+        if (dbg) printf("[!] exec_stub IOCTL failed\n");
+        return false;
+    }
+    if (!ctx.out[0]) {
+        if (dbg) printf("[!] stub returned no UnityEntry\n");
+        return false;
+    }
+    g_live = ctx;
+    g_live_valid = true;
+    if (dbg) {
+        printf("[+] live pointers:\n");
+        printf("    unity_entry  = %016llX\n", ctx.out[0]);
+        printf("    game         = %016llX\n", ctx.out[1]);
+        printf("    battle_model = %016llX\n", ctx.out[2]);
+        printf("    world_ent    = %016llX\n", ctx.out[3]);
+        printf("    entity_dict  = %016llX\n", ctx.out[4]);
+        printf("    dict_count   = %llu\n",    ctx.out[5]);
+        printf("    camera       = %016llX\n", ctx.out[6]);
+        printf("    self_char    = %016llX\n", ctx.out[7]);
+    }
+    return true;
+}
 
 int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int) {
     bool debug   = has_arg(L"--debug");
@@ -728,6 +774,17 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int) {
         }
     }
 
+    // --- stub-based live pointer resolution (driver mode) ---
+    if (use_drv) {
+        if (debug) printf("\n=== STUB RESOLVE ===\n");
+        if (resolve_live_pointers(base, debug)) {
+            if (debug) printf("[+] stub resolve OK\n");
+        } else {
+            if (debug) printf("[!] stub resolve FAILED — using RVA fallback\n");
+        }
+        if (debug) { printf("===\n\n"); fflush(stdout); }
+    }
+
     // --- find target window ---
     HWND target_wnd = nullptr;
     {
@@ -781,7 +838,22 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int) {
         bool chain_valid = false;
         uintptr_t ent_model = 0, dict = 0, entries_arr = 0;
         int32_t dict_count = 0;
-        if (rva_entities_ok) {
+
+        if (g_live_valid) {
+            ent_model = (uintptr_t)g_live.out[3];
+            if (ent_model && plausible(ent_model)) {
+                dict = rpm<uintptr_t>(ent_model + OFF_BATTLE_CHARS);
+                if (dict && plausible(dict)) {
+                    entries_arr = rpm<uintptr_t>(dict + 0x18);
+                    dict_count  = rpm<int32_t>(dict + 0x20);
+                    if (entries_arr && plausible(entries_arr) &&
+                        dict_count > 0 && dict_count <= 512)
+                        chain_valid = true;
+                    else
+                        dict_count = 0;
+                }
+            }
+        } else if (rva_entities_ok) {
             ent_model = rpm<uintptr_t>(base + resolved_entities_rva);
             if (ent_model && plausible(ent_model)) {
                 dict = rpm<uintptr_t>(ent_model + OFF_BATTLE_CHARS);
@@ -797,8 +869,25 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int) {
             }
         }
 
-        // Read camera — skip if RVA is stale
-        uintptr_t cam = rva_camera_ok ? rpm<uintptr_t>(base + RVA_BATTLE_CAMERA) : 0;
+        // Re-resolve if gate fails repeatedly (battle ended / scene change)
+        {
+            static int gate_fail_count = 0;
+            if (!chain_valid && g_live_valid) {
+                if (++gate_fail_count >= 300) {
+                    gate_fail_count = 0;
+                    resolve_live_pointers(base, debug);
+                }
+            } else {
+                gate_fail_count = 0;
+            }
+        }
+
+        // Read camera
+        uintptr_t cam = 0;
+        if (g_live_valid)
+            cam = (uintptr_t)g_live.out[6];
+        else if (rva_camera_ok)
+            cam = rpm<uintptr_t>(base + RVA_BATTLE_CAMERA);
         Vec3 cam_pos{}, cam_fwd{}, cam_right{}, cam_up{};
         if (cam) {
             cam_pos   = rpm<Vec3>(cam + OFF_CAM_POS);

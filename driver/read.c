@@ -221,15 +221,17 @@ static NTSTATUS HandleExecStub(PIRP Irp, PIO_STACK_LOCATION Stack, PULONG_PTR By
     if (!NT_SUCCESS(status))
         goto cleanup_stub;
 
-    /* zero output via write */
+    /* init output VA: copy caller's data if present, otherwise zero */
     {
-        PUCHAR zeros = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, outputSize, 'oreZ');
-        if (zeros) {
-            RtlZeroMemory(zeros, outputSize);
-            MmCopyVirtualMemory(PsGetCurrentProcess(), zeros,
-                                process, outVa, outputSize, KernelMode, &written);
-            ExFreePoolWithTag(zeros, 'oreZ');
-        }
+        PUCHAR initBuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, outputSize, 'tinI');
+        if (!initBuf) { status = STATUS_INSUFFICIENT_RESOURCES; goto cleanup_out; }
+        RtlZeroMemory(initBuf, outputSize);
+        ULONG initAvail = inLen - sizeof(EXEC_REQUEST) - stubSize;
+        if (initAvail > 0 && initAvail <= outputSize)
+            RtlCopyMemory(initBuf, stubSrc + stubSize, initAvail);
+        MmCopyVirtualMemory(PsGetCurrentProcess(), initBuf,
+                            process, outVa, outputSize, KernelMode, &written);
+        ExFreePoolWithTag(initBuf, 'tinI');
     }
 
     /* ---- attach and execute ---- */
@@ -269,6 +271,7 @@ static NTSTATUS HandleExecStub(PIRP Irp, PIO_STACK_LOCATION Stack, PULONG_PTR By
     }
 
     /* ---- cleanup (back at PASSIVE_LEVEL) ---- */
+cleanup_out:
     {
         SIZE_T freeSize = 0;
         ZwFreeVirtualMemory(hProcess, &outVa, &freeSize, MEM_RELEASE);

@@ -78,12 +78,13 @@ inline bool write_mem(uintptr_t addr, const void* buf, size_t size) {
 inline bool exec_stub(const void* stub, ULONG stubSize,
                       void* output, ULONG outputSize) {
     if (!g_device) return false;
-    std::vector<uint8_t> pkt(sizeof(EXEC_REQUEST) + stubSize);
+    std::vector<uint8_t> pkt(sizeof(EXEC_REQUEST) + stubSize + outputSize);
     auto* req = (EXEC_REQUEST*)pkt.data();
     req->ProcessId  = g_pid;
     req->StubSize   = stubSize;
     req->OutputSize = outputSize;
     memcpy(pkt.data() + sizeof(EXEC_REQUEST), stub, stubSize);
+    memcpy(pkt.data() + sizeof(EXEC_REQUEST) + stubSize, output, outputSize);
     DWORD out = 0;
     return DeviceIoControl(g_device, IOCTL_EXEC_STUB,
                pkt.data(), (DWORD)pkt.size(),
