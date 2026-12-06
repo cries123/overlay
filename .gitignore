@@ -5,3 +5,9 @@ build/
 debug.log
 modules.txt
 dump_modules.ps1
+*.obj
+*.txt
+*.cer
+*.pfx
+*.pvk
+tools/

@@ -5,7 +5,8 @@ struct stub_ctx {
     uint64_t ga_base;
     uint64_t fn_domain_get;
     uint64_t fn_thread_attach;
-    uint64_t fn_domain_get_assemblies;
+    uint64_t fn_thread_detach;
+    uint64_t fn_domain_assembly_open;
     uint64_t fn_assembly_get_image;
     uint64_t fn_class_from_name;
     uint64_t fn_class_get_type;
@@ -13,11 +14,11 @@ struct stub_ctx {
     uint64_t fn_find_any;
     uint64_t out[8];
     uint32_t max_stage;
-    uint32_t pad_;
+    uint32_t stub_rc;
 };
 
-// out[] layout:
-//  [0] UnityEntry instance  (stage 4+)  /  0xDEAD (stage 0)  /  domain ptr (stage 1-3)
+// out[] layout (stage 4):
+//  [0] UnityEntry instance
 //  [1] Game
 //  [2] BattleModel
 //  [3] WorldEntitiesModel
@@ -27,88 +28,95 @@ struct stub_ctx {
 //  [7] BattleCharacterModel (self)
 
 // Bisect stages:
-//  0 — write constant to out[0], return (proves call mechanism + blob/entry offset)
+//  0 — write constant 0xDEAD, return (proves call mechanism)
 //  1 — domain_get only
-//  2 — domain_get + thread_attach
-//  3 — domain_get + thread_attach + class resolution loop
-//  4 — full chain: class_get_type + type_get_object + find_any + chain walk
+//  2 — domain_get only (attach deferred to stage 4)
+//  3 — domain_assembly_open + assembly_get_image + class_from_name (no attach)
+//  4 — full chain: attach just before find_any, detach only on success
 
 #pragma section("STUB", read, execute)
 #pragma comment(linker, "/INCLUDE:stub_entry")
 
-__declspec(allocate("STUB")) const char k_ns[]   = "Game";
+__declspec(allocate("STUB")) const char k_asm[]  = "Game.dll";
+__declspec(allocate("STUB")) const char k_asm2[] = "Game";
+__declspec(allocate("STUB")) const char k_ns[]   = "Start";
 __declspec(allocate("STUB")) const char k_name[] = "UnityEntry";
 
 #pragma code_seg(push, "STUB")
 
 typedef void*  (*fn_domain_get)(void);
 typedef void*  (*fn_thread_attach)(void*);
-typedef void** (*fn_get_assemblies)(void*, size_t*);
+typedef void   (*fn_thread_detach)(void*);
+typedef void*  (*fn_domain_assembly_open)(void*, const char*);
 typedef void*  (*fn_assembly_get_image)(void*);
 typedef void*  (*fn_class_from_name)(void*, const char*, const char*);
 typedef void*  (*fn_class_get_type)(void*);
 typedef void*  (*fn_type_get_object)(void*);
-typedef void*  (*fn_find_any)(void*);
+typedef void*  (*fn_find_any)(void*, void*);
 
 extern "C" __declspec(noinline) int __stdcall stub_entry(stub_ctx* c)
 {
-    uint64_t* o = c->out;
+    volatile uint64_t* o = c->out;
     for (int i = 0; i < 8; i++) o[i] = 0;
     uint32_t stage = c->max_stage;
 
-    /* stage 0: prove the call mechanism works */
+    volatile uint32_t* rc = &c->stub_rc;
+    *rc = 0xFF;
+
     if (stage == 0) {
         o[0] = 0xDEAD;
+        *rc = 0;
         return 0;
     }
 
-    /* stage 1+: domain_get */
     void* domain = ((fn_domain_get)c->fn_domain_get)();
-    if (!domain) return 1;
+    if (!domain) { *rc = 1; return 1; }
     o[0] = (uint64_t)domain;
-    if (stage == 1) return 0;
+    if (stage == 1) { *rc = 0; return 0; }
 
-    /* stage 2+: thread_attach */
-    ((fn_thread_attach)c->fn_thread_attach)(domain);
-    if (stage == 2) return 0;
+    if (stage == 2) { *rc = 0; return 0; }
 
-    /* stage 3+: class resolution loop */
-    size_t n = 0;
-    void** asms = ((fn_get_assemblies)c->fn_domain_get_assemblies)(domain, &n);
-    if (!asms || !n) return 2;
-    if (n > 512) n = 512;
-
-    void* klass = 0;
-    for (size_t i = 0; i < n; i++) {
-        void* img = ((fn_assembly_get_image)c->fn_assembly_get_image)(asms[i]);
-        if (!img) continue;
-        klass = ((fn_class_from_name)c->fn_class_from_name)(img, k_ns, k_name);
-        if (klass) break;
+    /* stage 3+: chain (no attach until stage 4 find_any) */
+    void* asm_ = ((fn_domain_assembly_open)c->fn_domain_assembly_open)(domain, k_asm);
+    if (!asm_) {
+        asm_ = ((fn_domain_assembly_open)c->fn_domain_assembly_open)(domain, k_asm2);
+        if (!asm_) { *rc = 3; return 3; }
     }
-    if (!klass) return 2;
-    o[0] = (uint64_t)klass;
-    if (stage == 3) return 0;
+    void* img = ((fn_assembly_get_image)c->fn_assembly_get_image)(asm_);
+    if (!img) { *rc = 4; return 4; }
+    void* klass = ((fn_class_from_name)c->fn_class_from_name)(img, k_ns, k_name);
+    if (!klass) { *rc = 5; return 5; }
+    if (stage == 3) {
+        o[0] = (uint64_t)klass;
+        o[1] = (uint64_t)img;
+        o[2] = (uint64_t)asm_;
+        *rc = 0;
+        return 0;
+    }
 
-    /* stage 4: full chain */
+    /* stage 4: full chain — attach just before find_any, detach only on success */
     void* type = ((fn_class_get_type)c->fn_class_get_type)(klass);
-    if (!type) return 3;
+    if (!type) { *rc = 6; return 6; }
     void* tobj = ((fn_type_get_object)c->fn_type_get_object)(type);
-    if (!tobj) return 3;
+    if (!tobj) { *rc = 6; return 6; }
 
-    void* obj = ((fn_find_any)c->fn_find_any)(tobj);
-    if (!obj) return 4;
-    if (*(void**)obj != klass) return 5;
+    void* thread = ((fn_thread_attach)c->fn_thread_attach)(domain);
+
+    void* obj = ((fn_find_any)c->fn_find_any)(tobj, nullptr);
+    o[1] = (uint64_t)obj;
+    if (!obj) { *rc = 7; return 7; }
+    if (*(void**)obj != klass) { *rc = 8; return 8; }
 
     void* game = *(void**)((char*)obj + 0x28);
-    if (!game) return 6;
+    if (!game) { *rc = 9; return 9; }
     void* gm = *(void**)((char*)game + 0xD8);
-    if (!gm) return 6;
+    if (!gm) { *rc = 9; return 9; }
     void* bm = *(void**)((char*)gm + 0x10);
-    if (!bm) return 7;
+    if (!bm) { *rc = 10; return 10; }
     void* wem = *(void**)((char*)bm + 0x518);
-    if (!wem) return 8;
+    if (!wem) { *rc = 11; return 11; }
     void* dict = *(void**)((char*)wem + 0x18);
-    if (!dict) return 8;
+    if (!dict) { *rc = 11; return 11; }
 
     o[0] = (uint64_t)obj;
     o[1] = (uint64_t)game;
@@ -127,6 +135,8 @@ extern "C" __declspec(noinline) int __stdcall stub_entry(stub_ctx* c)
             o[7] = *(uint64_t*)((char*)pe + 0x20);
     }
 
+    if (thread) ((fn_thread_detach)c->fn_thread_detach)(thread);
+    *rc = 0;
     return 0;
 }
 

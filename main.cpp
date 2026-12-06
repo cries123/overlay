@@ -170,16 +170,19 @@ static float len(Vec3 v) { return sqrtf(v.x*v.x + v.y*v.y + v.z*v.z); }
 
 static stub_ctx g_live{};
 static bool g_live_valid = false;
+static uint64_t g_unity_base = 0;
+static uint32_t g_unity_size = 0;
 
 static bool verify_rvas(uintptr_t ga_base, bool dbg) {
     struct { const char* name; uint32_t expected; } checks[] = {
-        { "il2cpp_assembly_get_image",    0x006FDA80 },
-        { "il2cpp_class_from_name",       0x006FDAE0 },
-        { "il2cpp_class_get_type",        0x006F3580 },
-        { "il2cpp_domain_get",            0x006FDE20 },
-        { "il2cpp_domain_get_assemblies", 0x006FDE30 },
-        { "il2cpp_thread_attach",         0x006FEB20 },
-        { "il2cpp_type_get_object",       0x006FED30 },
+        { "il2cpp_assembly_get_image",      0x006FDA80 },
+        { "il2cpp_class_from_name",         0x006FDAE0 },
+        { "il2cpp_class_get_type",          0x00635880 },
+        { "il2cpp_domain_assembly_open",    0x006FDE10 },
+        { "il2cpp_domain_get",              0x006FDE20 },
+        { "il2cpp_thread_attach",           0x006FEB20 },
+        { "il2cpp_thread_detach",           0x006FEB40 },
+        { "il2cpp_type_get_object",         0x006FED30 },
     };
 
     IMAGE_DOS_HEADER dos{};
@@ -236,26 +239,55 @@ static bool verify_rvas(uintptr_t ga_base, bool dbg) {
             all_ok = false;
         }
     }
-    if (dbg && all_ok) printf("[+] all 7 il2cpp RVAs verified OK\n");
+    if (dbg && all_ok) printf("[+] all 8 il2cpp RVAs verified OK\n");
     return all_ok;
 }
 
 static bool resolve_live_pointers(uintptr_t ga_base, bool dbg, uint32_t stage = 4) {
     stub_ctx ctx{};
     ctx.ga_base                = ga_base;
-    ctx.fn_domain_get          = ga_base + 0x006FDE20;
-    ctx.fn_thread_attach       = ga_base + 0x006FEB20;
-    ctx.fn_domain_get_assemblies = ga_base + 0x006FDE30;
-    ctx.fn_assembly_get_image  = ga_base + 0x006FDA80;
-    ctx.fn_class_from_name     = ga_base + 0x006FDAE0;
-    ctx.fn_class_get_type      = ga_base + 0x006F3580;
-    ctx.fn_type_get_object     = ga_base + 0x006FED30;
-    ctx.fn_find_any            = ga_base + 0x062FB080;
+    ctx.fn_domain_get            = ga_base + 0x006FDE20;
+    ctx.fn_thread_attach         = ga_base + 0x006FEB20;
+    ctx.fn_thread_detach         = ga_base + 0x006FEB40;
+    ctx.fn_domain_assembly_open  = ga_base + 0x006FDE10;
+    ctx.fn_assembly_get_image    = ga_base + 0x006FDA80;
+    ctx.fn_class_from_name       = ga_base + 0x006FDAE0;
+    ctx.fn_class_get_type        = ga_base + 0x00635880;
+    ctx.fn_type_get_object       = ga_base + 0x006FED30;
+    ctx.fn_find_any              = ga_base + 0x062FB080;
     ctx.max_stage              = stage;
 
     if (!verify_rvas(ga_base, dbg)) {
         if (dbg) printf("[!] RVA verification failed — aborting stub call\n");
         return false;
+    }
+
+    if (stage >= 4) {
+        uint8_t prol[8]{};
+        bool prol_ok = read_mem(ga_base + 0x062FB080, prol, 8);
+        if (dbg) {
+            printf("[*] find_any prologue @ 0x062FB080:");
+            if (prol_ok) for (int i = 0; i < 8; i++) printf(" %02X", prol[i]);
+            else printf(" READ FAILED");
+            printf("\n");
+        }
+        if (!prol_ok) return false;
+        bool all_zero = true, all_cc = true;
+        for (int i = 0; i < 8; i++) {
+            if (prol[i] != 0x00) all_zero = false;
+            if (prol[i] != 0xCC) all_cc = false;
+        }
+        bool valid = !all_zero && !all_cc
+            && ((prol[0] == 0x55 && prol[1] == 0x48)
+             || (prol[0] == 0x48 && (prol[1] == 0x89 || prol[1] == 0x8B || prol[1] == 0x83))
+             || (prol[0] == 0x40 && prol[1] >= 0x50 && prol[1] <= 0x57)
+             || (prol[0] == 0x4C && prol[1] == 0x89)
+             || (prol[0] == 0x41 && prol[1] >= 0x50 && prol[1] <= 0x57));
+        if (!valid) {
+            if (dbg) printf("[!] find_any prologue implausible — aborting (return 12)\n");
+            return false;
+        }
+        if (dbg) printf("[+] find_any prologue OK\n");
     }
 
     const void* blob = nullptr;
@@ -276,27 +308,343 @@ static bool resolve_live_pointers(uintptr_t ga_base, bool dbg, uint32_t stage = 
         if (dbg) printf("[!] exec_stub IOCTL failed\n");
         return false;
     }
+    if (dbg) {
+        printf("[+] stage %u result (stub_rc=%u):\n", stage, ctx.stub_rc);
+        for (int i = 0; i < 8; i++)
+            printf("    out[%d] = %016llX\n", i, ctx.out[i]);
+    }
+    if (ctx.stub_rc != 0) {
+        if (dbg) printf("[!] stub returned error %u\n", ctx.stub_rc);
+        return false;
+    }
     if (!ctx.out[0]) {
         if (dbg) printf("[!] stub returned nothing in out[0]\n");
         return false;
-    }
-    if (dbg) {
-        printf("[+] stage %u result:  out[0] = %016llX\n", stage, ctx.out[0]);
-        if (stage >= 4) {
-            printf("    game         = %016llX\n", ctx.out[1]);
-            printf("    battle_model = %016llX\n", ctx.out[2]);
-            printf("    world_ent    = %016llX\n", ctx.out[3]);
-            printf("    entity_dict  = %016llX\n", ctx.out[4]);
-            printf("    dict_count   = %llu\n",    ctx.out[5]);
-            printf("    camera       = %016llX\n", ctx.out[6]);
-            printf("    self_char    = %016llX\n", ctx.out[7]);
-        }
     }
     if (stage == 4) {
         g_live = ctx;
         g_live_valid = true;
     }
     return true;
+}
+
+// --- GOM chain resolver (pure external reads) ---
+
+static bool PL(uint64_t v) { return v >= 0x10000ULL && v < 0x00007FFFFFFFFFFFULL; }
+
+static bool ascii_at(uint64_t addr, char* out, int maxlen) {
+    if (!PL(addr)) return false;
+    memset(out, 0, maxlen);
+    if (!read_mem((uintptr_t)addr, out, maxlen - 1)) return false;
+    for (int i = 0; i < maxlen - 1 && out[i]; i++)
+        if ((unsigned char)out[i] < 0x20 || (unsigned char)out[i] > 0x7E)
+            { out[i] = 0; break; }
+    return out[0] != 0;
+}
+
+static bool il2cpp_string_read(uint64_t str, char* out, int maxlen) {
+    if (!PL(str)) return false;
+    memset(out, 0, maxlen);
+    int32_t len = rpm<int32_t>((uintptr_t)(str + 0x10));
+    if (len <= 0 || len >= maxlen) return false;
+    uint16_t buf[128] = {};
+    int to_read = len < 127 ? len : 127;
+    if (!read_mem((uintptr_t)(str + 0x14), buf, to_read * 2)) return false;
+    for (int i = 0; i < to_read; i++) {
+        if (buf[i] == 0) break;
+        if (buf[i] > 127) { out[0] = 0; return false; }
+        out[i] = (char)buf[i];
+    }
+    return out[0] != 0;
+}
+
+static bool obj_name(uint64_t obj, unsigned off, char* out, int maxlen) {
+    if (!PL(obj)) return false;
+    uint64_t ptr = rpm<uint64_t>((uintptr_t)(obj + off));
+    if (!PL(ptr)) return false;
+    if (ascii_at(ptr, out, maxlen) && strlen(out) >= 2) return true;
+    if (il2cpp_string_read(ptr, out, maxlen) && strlen(out) >= 2) return true;
+    return false;
+}
+
+static bool u_is(uint64_t obj, const char* expected) {
+    if (!PL(obj)) return false;
+    uint64_t klass = rpm<uint64_t>((uintptr_t)obj);
+    if (!PL(klass)) return false;
+    uint64_t name_ptr = rpm<uint64_t>((uintptr_t)(klass + 0x10));
+    char name[64] = {};
+    if (!ascii_at(name_ptr, name, sizeof(name))) return false;
+    if (strcmp(name, expected) == 0) return true;
+    const char* dot = strrchr(expected, '.');
+    if (dot && strcmp(name, dot + 1) == 0) return true;
+    return false;
+}
+
+// GOM list check: structural only, no name required.
+// Returns: 2 = has ≥2 distinct valid nodes, 1 = empty circular (node==end, node!=0), 0 = invalid
+static int gom_list_score(uint64_t gom, unsigned off) {
+    uint64_t node = rpm<uint64_t>((uintptr_t)(gom + off));
+    uint64_t end  = rpm<uint64_t>((uintptr_t)(gom + off - 8));
+    if (!PL(node) || !PL(end)) return 0;
+    if (node == end) return 1;
+    uint64_t diff = (node > end) ? (node - end) : (end - node);
+    if (diff > 0x100000) return 0;
+    uint64_t obj = rpm<uint64_t>((uintptr_t)(node + 0x10));
+    if (!PL(obj)) return 0;
+    uint64_t next = rpm<uint64_t>((uintptr_t)(node + 8));
+    if (!PL(next)) return 0;
+    if (next == node) return 1;
+    return 2;
+}
+
+static bool gom_lists_ok(uint64_t gom) {
+    int s08 = gom_list_score(gom, 0x08);
+    int s18 = gom_list_score(gom, 0x18);
+    int s28 = gom_list_score(gom, 0x28);
+    int populated = (s08 >= 2) + (s18 >= 2) + (s28 >= 2);
+    int valid     = (s08 >= 1) + (s18 >= 1) + (s28 >= 1);
+    return populated >= 1 && valid >= 2;
+}
+
+static bool gom_lists_ok_dbg(uint64_t gom, bool log) {
+    int s08 = gom_list_score(gom, 0x08);
+    int s18 = gom_list_score(gom, 0x18);
+    int s28 = gom_list_score(gom, 0x28);
+    int populated = (s08 >= 2) + (s18 >= 2) + (s28 >= 2);
+    int valid     = (s08 >= 1) + (s18 >= 1) + (s28 >= 1);
+    bool ok = populated >= 1 && valid >= 2;
+    if (log) {
+        printf("[gom] candidate 0x%llX: +08=%d +18=%d +28=%d pop=%d val=%d %s\n",
+            (unsigned long long)gom, s08, s18, s28, populated, valid, ok ? "PASS" : "FAIL");
+        if (!ok) {
+            for (unsigned off : {0x08u, 0x18u, 0x28u}) {
+                uint64_t nd = rpm<uint64_t>((uintptr_t)(gom + off));
+                uint64_t en = rpm<uint64_t>((uintptr_t)(gom + off - 8));
+                printf("  +0x%02X node=0x%llX end=0x%llX\n",
+                    off, (unsigned long long)nd, (unsigned long long)en);
+            }
+        }
+    }
+    return ok;
+}
+
+static uint64_t find_gom_dynamic(uint64_t module, bool dbg) {
+    uint8_t dos[0x40];
+    if (!read_mem((uintptr_t)module, dos, sizeof(dos))) return 0;
+    int32_t e = 0;
+    memcpy(&e, dos + 0x3C, 4);
+    if (e <= 0 || e > 0x1000) return 0;
+    uint16_t nsec = 0, opt = 0;
+    read_mem((uintptr_t)(module + e + 6), &nsec, 2);
+    read_mem((uintptr_t)(module + e + 0x14), &opt, 2);
+    uint64_t sec = module + e + 24 + opt;
+    for (int i = 0; i < nsec && i < 96; ++i) {
+        uint8_t sh[40];
+        if (!read_mem((uintptr_t)(sec + (uint64_t)i * 40), sh, sizeof(sh))) break;
+        uint32_t vsize = 0, vaddr = 0, chars = 0;
+        memcpy(&vsize, sh + 8, 4);
+        memcpy(&vaddr, sh + 12, 4);
+        memcpy(&chars, sh + 36, 4);
+        if (!(chars & 0x80000000u)) continue;
+        if (vsize == 0 || vsize > 0x2000000u) continue;
+        if (vsize > 0x800000u) vsize = 0x800000u;
+        if (dbg) printf("[gom] scanning section %d  vaddr=0x%X  vsize=0x%X\n", i, vaddr, vsize);
+        int probes = 0;
+        for (uint64_t off = 0; off + 0x40 <= vsize; off += 8) {
+            uint64_t addr = module + vaddr + off;
+            if (++probes > 262144) goto next_section;
+            bool log_this = dbg && probes <= 16;
+            if (log_this ? gom_lists_ok_dbg(addr, true) : gom_lists_ok(addr)) {
+                if (dbg) printf("[gom] found dynamic GOM at section+0x%llX = 0x%llX (probe %d)\n",
+                    (unsigned long long)off, (unsigned long long)addr, probes);
+                return addr;
+            }
+        }
+        next_section:
+        if (dbg) printf("[gom] section %d: %d probes tested\n", i, probes);
+    }
+    if (dbg) printf("[gom] dynamic scan: no GOM found\n");
+    return 0;
+}
+
+static uint64_t entry_component(uint64_t object) {
+    uint64_t array = rpm<uint64_t>((uintptr_t)(object + 0x20));
+    int count = rpm<int32_t>((uintptr_t)(object + 0x30));
+    if (!PL(array) || count < 1 || count > 256) return 0;
+    for (int i = 0; i < count; ++i) {
+        uint64_t native = rpm<uint64_t>((uintptr_t)(array + (uint64_t)i * 0x10 + 8));
+        if (!PL(native)) continue;
+        uint64_t handle = rpm<uint64_t>((uintptr_t)(native + 0x18)) & ~7ULL;
+        uint64_t managed = PL(handle) ? rpm<uint64_t>((uintptr_t)handle) : 0;
+        if (u_is(managed, "UnityEntry")) return managed;
+        managed = rpm<uint64_t>((uintptr_t)(native + 0x28));
+        if (u_is(managed, "UnityEntry")) return managed;
+    }
+    return 0;
+}
+
+struct gom_roots {
+    uint64_t world;
+    uint64_t battle;
+    uint64_t battle_model;
+    uint64_t camera;
+};
+
+static uint64_t g_gom_dump_last = 0;
+
+static bool entry_roots_gom(uint64_t gom, gom_roots* roots, bool dbg) {
+    memset(roots, 0, sizeof(*roots));
+
+    if (dbg && gom != g_gom_dump_last) {
+        g_gom_dump_last = gom;
+        printf("[gom] struct dump @ 0x%llX:\n", (unsigned long long)gom);
+        for (int i = 0; i <= 0x40; i += 8)
+            printf("  +0x%02X = 0x%llX\n", i,
+                (unsigned long long)rpm<uint64_t>((uintptr_t)(gom + i)));
+
+        const unsigned dump_lists[] = { 0x08, 0x18, 0x28 };
+        for (int dl = 0; dl < 3; ++dl) {
+            unsigned off = dump_lists[dl];
+            uint64_t nd = rpm<uint64_t>((uintptr_t)(gom + off));
+            uint64_t en = rpm<uint64_t>((uintptr_t)(gom + off - 8));
+            printf("[gom] list +0x%02X: node=0x%llX  end=0x%llX  eq=%d\n",
+                off, (unsigned long long)nd, (unsigned long long)en, nd == en ? 1 : 0);
+            for (int j = 0; j < 4 && PL(nd) && nd != en; ++j) {
+                uint64_t obj = rpm<uint64_t>((uintptr_t)(nd + 0x10));
+                printf("  [%d] node=0x%llX  obj=0x%llX\n",
+                    j, (unsigned long long)nd, (unsigned long long)obj);
+                if (PL(obj)) {
+                    for (unsigned np = 0x30; np <= 0x80; np += 8) {
+                        char nm[64] = {};
+                        if (obj_name(obj, np, nm, sizeof(nm)))
+                            printf("    obj+0x%02X -> \"%s\"\n", np, nm);
+                    }
+                }
+                uint64_t nx = rpm<uint64_t>((uintptr_t)(nd + 8));
+                if (!PL(nx) || nx == nd) break;
+                nd = nx;
+            }
+        }
+        fflush(stdout);
+    }
+
+    const unsigned lists[] = { 0x18, 0x28, 0x08 };
+    for (unsigned l = 0; l < 3; ++l) {
+        uint64_t node = rpm<uint64_t>((uintptr_t)(gom + lists[l]));
+        uint64_t end  = rpm<uint64_t>((uintptr_t)(gom + lists[l] - 8));
+        for (int n = 0; PL(node) && node != end && n < 64; ++n) {
+            uint64_t object = rpm<uint64_t>((uintptr_t)(node + 0x10));
+            char name[64] = {};
+            bool name_match = false;
+            if (PL(object)) {
+                for (unsigned noff = 0x30; noff <= 0x80; noff += 8) {
+                    if (obj_name(object, noff, name, sizeof(name)) && strcmp(name, "UnityEntry") == 0) {
+                        name_match = true;
+                        break;
+                    }
+                }
+            }
+            if (name_match) {
+                if (dbg) printf("[gom] found UnityEntry GameObject @ 0x%llX\n", (unsigned long long)object);
+                uint64_t entry = entry_component(object);
+                if (!PL(entry)) { if (dbg) printf("[gom] entry_component failed, trying next\n"); goto next_node; }
+                if (dbg) printf("[gom] managed UnityEntry @ 0x%llX\n", (unsigned long long)entry);
+
+                {
+                    uint64_t game = rpm<uint64_t>((uintptr_t)(entry + 0x28));
+                    if (!u_is(game, "Game")) { if (dbg) printf("[gom] _game u_is failed\n"); goto next_node; }
+
+                    uint64_t model = rpm<uint64_t>((uintptr_t)(game + 0xD8));
+                    if (!u_is(model, "GameModel")) { if (dbg) printf("[gom] GameModel u_is failed\n"); goto next_node; }
+
+                    uint64_t bm = rpm<uint64_t>((uintptr_t)(model + 0x10));
+                    if (!u_is(bm, "BattleModel")) { if (dbg) printf("[gom] BattleModel u_is failed\n"); goto next_node; }
+
+                    uint64_t battle = rpm<uint64_t>((uintptr_t)(bm + 0x90));
+                    if (!u_is(battle, "BattleEntitiesModel")) { if (dbg) printf("[gom] BattleEntitiesModel u_is failed\n"); goto next_node; }
+
+                    uint64_t world = rpm<uint64_t>((uintptr_t)(battle + 0x60));
+                    if (!u_is(world, "WorldEntitiesModel")) { if (dbg) printf("[gom] WorldEntitiesModel u_is failed\n"); goto next_node; }
+
+                    roots->world = world;
+                    roots->battle = battle;
+                    roots->battle_model = bm;
+
+                    uint64_t camera = rpm<uint64_t>((uintptr_t)(bm + 0x358));
+                    if (PL(camera)) roots->camera = camera;
+
+                    if (dbg) {
+                        printf("[gom] chain complete:\n");
+                        printf("  entry    = 0x%llX\n", (unsigned long long)entry);
+                        printf("  game     = 0x%llX\n", (unsigned long long)game);
+                        printf("  model    = 0x%llX\n", (unsigned long long)model);
+                        printf("  bm       = 0x%llX\n", (unsigned long long)bm);
+                        printf("  battle   = 0x%llX\n", (unsigned long long)battle);
+                        printf("  world    = 0x%llX\n", (unsigned long long)world);
+                        printf("  camera   = 0x%llX\n", (unsigned long long)camera);
+                    }
+                    return true;
+                }
+            }
+            next_node:
+            {
+                uint64_t next = rpm<uint64_t>((uintptr_t)(node + 8));
+                if (next == node) break;
+                node = next;
+            }
+        }
+    }
+    if (dbg) printf("[gom] UnityEntry not found in any GOM list\n");
+    return false;
+}
+
+constexpr uint64_t GOM_RVA_HINT = 0x2230768;
+
+static bool resolve_gom(uint64_t unity_base, uint32_t unity_size, bool dbg) {
+    if (dbg) printf("\n=== GOM RESOLVE ===\n");
+
+    for (int attempt = 0; attempt < 25; ++attempt) {
+        if (attempt > 0) {
+            if (dbg) printf("[gom] retry %d/25...\n", attempt);
+            Sleep(1000);
+        }
+
+        uint64_t gom = 0;
+        if (unity_size > GOM_RVA_HINT + 8) {
+            uint64_t fixed_raw = rpm<uint64_t>((uintptr_t)(unity_base + GOM_RVA_HINT));
+            if (dbg && attempt == 0)
+                printf("[gom] fixed RVA raw: *(0x%llX) = 0x%llX  PL=%d\n",
+                    (unsigned long long)(unity_base + GOM_RVA_HINT),
+                    (unsigned long long)fixed_raw, PL(fixed_raw) ? 1 : 0);
+            if (PL(fixed_raw) && gom_lists_ok(fixed_raw)) {
+                gom = fixed_raw;
+                if (dbg) printf("[gom] fixed RVA 0x%llX -> GOM 0x%llX (valid)\n",
+                    (unsigned long long)GOM_RVA_HINT, (unsigned long long)gom);
+            }
+        }
+        if (!gom) {
+            if (dbg) printf("[gom] fixed RVA miss, running dynamic scan...\n");
+            gom = find_gom_dynamic(unity_base, dbg);
+        }
+        if (!gom) {
+            if (dbg) printf("[gom] no GOM found this attempt\n");
+            continue;
+        }
+
+        gom_roots roots{};
+        if (entry_roots_gom(gom, &roots, dbg)) {
+            g_live.out[3] = roots.world;
+            g_live.out[6] = roots.camera;
+            g_live_valid = true;
+            if (dbg) printf("[gom] resolve OK — wem=0x%llX cam=0x%llX\n",
+                (unsigned long long)roots.world, (unsigned long long)roots.camera);
+            printf("===\n\n");
+            return true;
+        }
+    }
+
+    if (dbg) printf("[gom] resolve FAILED after 25 attempts\n===\n\n");
+    return false;
 }
 
 int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int) {
@@ -799,6 +1147,37 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int) {
                         (unsigned long long)wem_cls);
                 }
             }
+            // --- scan .data for UnityEntry TypeInfo ---
+            uintptr_t ue_cls = 0;
+            {
+                printf("\n[UE] scanning .data for UnityEntry TypeInfo...\n");
+                constexpr size_t CHUNK = 1 << 20;
+                auto* sbuf = (uint8_t*)malloc(CHUNK);
+                for (size_t off = 0; off < data_sz && !ue_cls; off += CHUNK) {
+                    size_t rsz = data_sz - off;
+                    if (rsz > CHUNK) rsz = CHUNK;
+                    if (!read_mem(base + data_rva + off, sbuf, rsz)) continue;
+                    for (size_t k = 0; k + 8 <= rsz && !ue_cls; k += 8) {
+                        uintptr_t v = 0;
+                        memcpy(&v, sbuf + k, 8);
+                        if (v < 0x10000 || v > 0x7FFFFFFFFFFF) continue;
+                        uintptr_t np2 = rpm<uintptr_t>(v + 0x10);
+                        char cn[64] = {};
+                        if (read_cstr(np2, cn, 64) && strcmp(cn, "UnityEntry") == 0) {
+                            ue_cls = v;
+                            printf("[UE] TypeInfo RVA=0x%llX  cls=0x%llX\n",
+                                (unsigned long long)(data_rva + off + k),
+                                (unsigned long long)ue_cls);
+                            uintptr_t sf_b8 = rpm<uintptr_t>(ue_cls + 0xB8);
+                            uintptr_t sf_c8 = rpm<uintptr_t>(ue_cls + 0xC8);
+                            printf("[UE] statics: +0xB8=0x%llX  +0xC8=0x%llX\n",
+                                (unsigned long long)sf_b8, (unsigned long long)sf_c8);
+                        }
+                    }
+                }
+                free(sbuf);
+                if (!ue_cls) printf("[UE] UnityEntry TypeInfo not found\n");
+            }
             fflush(stdout);
 
             // --- scan .data for static slot by class match ---
@@ -873,10 +1252,102 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int) {
         }
     }
 
-    // --- stub-based live pointer resolution (driver mode) ---
+    // --- GOM chain resolver (pure external reads, no injection) ---
+    bool use_gom = has_arg(L"--gom");
+    if (use_gom) {
+        HANDLE qh2 = use_drv
+            ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, g_pid)
+            : g_proc;
+        Module unity_mod{};
+        try { unity_mod = module_from_peb(qh2, L"UnityPlayer.dll"); }
+        catch (...) {}
+        if (use_drv && qh2) CloseHandle(qh2);
+
+        if (unity_mod.base) {
+            g_unity_base = (uint64_t)unity_mod.base;
+            g_unity_size = (uint32_t)unity_mod.size;
+            if (debug) printf("[+] UnityPlayer.dll base=0x%llX  size=0x%X\n",
+                (unsigned long long)g_unity_base, g_unity_size);
+        } else {
+            if (debug) printf("[!] UnityPlayer.dll not found\n");
+        }
+
+        // --- Static class-pointer chain probe ---
+        if (debug) {
+            printf("\n=== STATIC CHAIN PROBE ===\n");
+            constexpr uint64_t RVA_GAME_TI = 0x81EE150;
+            uint64_t game_klass = rpm<uint64_t>((uintptr_t)(base + RVA_GAME_TI));
+            printf("[static] *(ga+0x81EE150) = 0x%llX\n", (unsigned long long)game_klass);
+            if (PL(game_klass)) {
+                char cname[64] = {};
+                uint64_t np = rpm<uint64_t>((uintptr_t)(game_klass + 0x10));
+                ascii_at(np, cname, sizeof(cname));
+                printf("[static] klass name = \"%s\"\n", cname);
+
+                uint64_t sf_b8 = rpm<uint64_t>((uintptr_t)(game_klass + 0xB8));
+                uint64_t sf_c8 = rpm<uint64_t>((uintptr_t)(game_klass + 0xC8));
+                printf("[static] *(klass+0xB8) = 0x%llX  PL=%d\n",
+                    (unsigned long long)sf_b8, PL(sf_b8) ? 1 : 0);
+                printf("[static] *(klass+0xC8) = 0x%llX  PL=%d\n",
+                    (unsigned long long)sf_c8, PL(sf_c8) ? 1 : 0);
+
+                for (uint64_t sf : {sf_b8, sf_c8}) {
+                    if (!PL(sf)) continue;
+                    printf("[static] probing static fields @ 0x%llX:\n", (unsigned long long)sf);
+                    for (int i = 0; i < 8; i++) {
+                        uint64_t val = rpm<uint64_t>((uintptr_t)(sf + i * 8));
+                        printf("  +0x%02X = 0x%llX", i * 8, (unsigned long long)val);
+                        if (PL(val) && u_is(val, "Game"))
+                            printf("  <-- Game instance!");
+                        printf("\n");
+                    }
+                }
+
+                // Try chain from both offsets 0xD8 and 0xE0 for GameModel
+                for (uint64_t sf : {sf_b8, sf_c8}) {
+                    if (!PL(sf)) continue;
+                    for (int i = 0; i < 8; i++) {
+                        uint64_t game = rpm<uint64_t>((uintptr_t)(sf + i * 8));
+                        if (!PL(game) || !u_is(game, "Game")) continue;
+                        printf("[static] Game instance @ 0x%llX (statics+0x%X)\n",
+                            (unsigned long long)game, i * 8);
+                        for (unsigned gm_off : {0xD8u, 0xE0u}) {
+                            uint64_t gm = rpm<uint64_t>((uintptr_t)(game + gm_off));
+                            if (PL(gm) && u_is(gm, "GameModel")) {
+                                printf("[static] GameModel @ +0x%X = 0x%llX\n", gm_off, (unsigned long long)gm);
+                                uint64_t bm = rpm<uint64_t>((uintptr_t)(gm + 0x10));
+                                if (PL(bm) && u_is(bm, "BattleModel")) {
+                                    printf("[static] BattleModel @ 0x%llX\n", (unsigned long long)bm);
+                                    uint64_t wem = rpm<uint64_t>((uintptr_t)(bm + 0x518));
+                                    printf("[static] WEM(+0x518) @ 0x%llX  u_is=%d\n",
+                                        (unsigned long long)wem,
+                                        PL(wem) && u_is(wem, "WorldEntitiesModel") ? 1 : 0);
+                                    uint64_t cam = rpm<uint64_t>((uintptr_t)(bm + 0x358));
+                                    printf("[static] Camera(+0x358) @ 0x%llX\n", (unsigned long long)cam);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            printf("===\n\n");
+            fflush(stdout);
+        }
+
+        // GOM resolve (fallback)
+        if (!g_live_valid && g_unity_base)
+            resolve_gom(g_unity_base, g_unity_size, debug);
+    }
+
+    // (self+camera probe moved to render loop)
+
+    // --- stub-based live pointer resolution (driver mode, skip if --gom/--self) ---
+    bool use_self = has_arg(L"--self");
     uint32_t bisect_stage = get_stage_arg();
-    if (use_drv) {
+    if (use_drv && !use_gom && !use_self) {
         if (debug) printf("\n=== STUB RESOLVE (stage %u) ===\n", bisect_stage);
+        if (debug) printf("[*] base source: %ls @ 0x%llX\n",
+                          TARGET_MODULE, (unsigned long long)base);
         if (resolve_live_pointers(base, debug, bisect_stage)) {
             if (debug) printf("[+] stub resolve OK\n");
         } else {
@@ -975,7 +1446,10 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int) {
             if (!chain_valid && g_live_valid) {
                 if (++gate_fail_count >= 300) {
                     gate_fail_count = 0;
-                    resolve_live_pointers(base, debug);
+                    if (use_gom && g_unity_base)
+                        resolve_gom(g_unity_base, g_unity_size, debug);
+                    else if (use_drv)
+                        resolve_live_pointers(base, debug);
                 }
             } else {
                 gate_fail_count = 0;
@@ -1118,6 +1592,124 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int) {
                     printf("[ent] [%d] sx=%.0f sy=%.0f dist=%.0f dead=%d player=%d\n",
                         i, sx, sy, dist, is_dead, is_player);
                 }
+            }
+        }
+
+        // --- live self+camera probe (every 60 frames, field-truth offsets) ---
+        if (use_self && debug && frame_num % 60 == 0) {
+            uintptr_t sp_static = rpm<uintptr_t>(base + RVA_BATTLE_CHAR_SELF);
+            uintptr_t cp = rpm<uintptr_t>(base + RVA_BATTLE_CAMERA);
+
+            // --- reverse-chain: camera → BattleModel → WEM → dict (once) ---
+            static uintptr_t g_battle_model = 0;
+            static uintptr_t g_wem_live = 0;
+            if (!g_battle_model && cp && plausible(cp) && frame_num % 300 == 0) {
+                printf("[chain] searching for BattleModel via camera 0x%llX...\n",
+                    (unsigned long long)cp);
+                IMAGE_DOS_HEADER dos2{};
+                read_mem(base, &dos2, sizeof(dos2));
+                IMAGE_NT_HEADERS64 nt2{};
+                read_mem(base + dos2.e_lfanew, &nt2, sizeof(nt2));
+                uintptr_t sec2 = base + dos2.e_lfanew + sizeof(IMAGE_NT_HEADERS64);
+                for (WORD s = 0; s < nt2.FileHeader.NumberOfSections && !g_battle_model; ++s) {
+                    IMAGE_SECTION_HEADER sh2{};
+                    read_mem(sec2 + s * sizeof(sh2), &sh2, sizeof(sh2));
+                    if (memcmp(sh2.Name, ".data", 5) != 0) continue;
+                    uintptr_t dbase = base + sh2.VirtualAddress;
+                    uint32_t dsz = sh2.Misc.VirtualSize;
+                    constexpr size_t CHUNK = 1 << 20;
+                    auto* cbuf = (uint8_t*)malloc(CHUNK);
+                    for (size_t off = 0; off < dsz && !g_battle_model; off += CHUNK) {
+                        size_t rsz = dsz - off;
+                        if (rsz > CHUNK) rsz = CHUNK;
+                        if (!read_mem(dbase + off, cbuf, rsz)) continue;
+                        for (size_t k = 0; k + 8 <= rsz; k += 8) {
+                            uintptr_t v = 0;
+                            memcpy(&v, cbuf + k, 8);
+                            if (!v || v < 0x10000 || v > 0x7FFFFFFFFFFF) continue;
+                            uintptr_t check = rpm<uintptr_t>(v + 0x358);
+                            if (check == cp) {
+                                g_battle_model = v;
+                                printf("[chain] BattleModel = 0x%llX (found at .data+0x%llX)\n",
+                                    (unsigned long long)v, (unsigned long long)(off + k));
+                                uintptr_t bem = rpm<uintptr_t>(v + 0x90);
+                                if (bem && plausible(bem)) {
+                                    uintptr_t wem = rpm<uintptr_t>(bem + 0x60);
+                                    if (wem && plausible(wem)) {
+                                        g_wem_live = wem;
+                                        printf("[chain] BEM=0x%llX  WEM=0x%llX\n",
+                                            (unsigned long long)bem, (unsigned long long)wem);
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    free(cbuf);
+                }
+                if (!g_battle_model) printf("[chain] BattleModel not found\n");
+                fflush(stdout);
+            }
+
+            // --- walk _battleCharacters dict from live WEM ---
+            if (g_wem_live && frame_num % 60 == 0) {
+                uintptr_t dict = rpm<uintptr_t>(g_wem_live + 0x18);
+                if (dict && plausible(dict)) {
+                    uintptr_t entries = rpm<uintptr_t>(dict + 0x18);
+                    int32_t count = rpm<int32_t>(dict + 0x20);
+                    if (entries && plausible(entries) && count > 0 && count <= 512) {
+                        if (frame_num % 300 == 0) {
+                            printf("[dict] wem=0x%llX  dict=0x%llX  count=%d  entries=0x%llX\n",
+                                (unsigned long long)g_wem_live, (unsigned long long)dict,
+                                count, (unsigned long long)entries);
+                        }
+                        for (int i = 0; i < count && i < 64; i++) {
+                            uintptr_t entry = entries + 0x20 + (uintptr_t)i * 24;
+                            uintptr_t bc = rpm<uintptr_t>(entry + 0x10);
+                            if (!bc || !plausible(bc)) continue;
+                            int32_t eid = rpm<int32_t>(bc + 0x38);
+                            uintptr_t t = rpm<uintptr_t>(bc + 0x58);
+                            float px = 0, py = 0, pz = 0;
+                            if (t && plausible(t) && !(t & 7)) {
+                                px = rpm<float>((uintptr_t)(t + 0x10));
+                                py = rpm<float>((uintptr_t)(t + 0x14));
+                                pz = rpm<float>((uintptr_t)(t + 0x18));
+                            }
+                            if (frame_num % 300 == 0 || (px != 0 || py != 0 || pz != 0)) {
+                                printf("[ent] f=%d [%d] id=%d pos=(%+.1f,%+.1f,%+.1f) bc=0x%llX t=0x%llX\n",
+                                    frame_num, i, eid, px, py, pz,
+                                    (unsigned long long)bc, (unsigned long long)t);
+                            }
+                        }
+                    }
+                }
+
+                // camera inline
+                float cx = rpm<float>(cp + 0x10);
+                float cy = rpm<float>(cp + 0x14);
+                float cz = rpm<float>(cp + 0x18);
+                float fx = rpm<float>(cp + 0x3C);
+                float fy = rpm<float>(cp + 0x40);
+                float fz = rpm<float>(cp + 0x44);
+                printf("[probe] f=%d  cam=(%+.1f,%+.1f,%+.1f) fwd=(%+.2f,%+.2f,%+.2f)\n",
+                    frame_num, cx, cy, cz, fx, fy, fz);
+                fflush(stdout);
+            } else if (frame_num % 300 == 0) {
+                // static fallback diagnostic
+                printf("[probe] f=%d  static_self=0x%llX  cam=0x%llX  bm=0x%llX  wem=0x%llX\n",
+                    frame_num, (unsigned long long)sp_static, (unsigned long long)cp,
+                    (unsigned long long)g_battle_model, (unsigned long long)g_wem_live);
+
+                if (sp_static && plausible(sp_static)) {
+                    uint64_t t = rpm<uint64_t>((uintptr_t)(sp_static + 0x58));
+                    uint32_t raw38 = rpm<uint32_t>((uintptr_t)(sp_static + 0x38));
+                    uint8_t tbytes[12] = {};
+                    if (PL(t)) read_mem((uintptr_t)(t + 0x10), tbytes, 12);
+                    float* tf = (float*)tbytes;
+                    printf("[static] +0x38=0x%08X  t(+0x58)=0x%llX  t.xyz=(%+.4f,%+.4f,%+.4f)\n",
+                        raw38, (unsigned long long)t, tf[0], tf[1], tf[2]);
+                }
+                fflush(stdout);
             }
         }
 
