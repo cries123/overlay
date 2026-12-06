@@ -390,26 +390,61 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int) {
                     (unsigned long long)cam, cx, cy, cz);
             }
 
-            // Step 5: try +0x1C0 as Il2CppString
-            uintptr_t nick = rpm<uintptr_t>(self_ptr + 0x1C0);
-            if (nick) {
-                printf("\n[5] +0x1C0 raw qwords:\n");
-                for (int i = 0; i < 4; ++i) {
-                    uintptr_t v = rpm<uintptr_t>(nick + i * 8);
+            // Step 5: nickname via IPrimitiveModel<string>
+            auto heap_ok = [](uintptr_t p) { return p > 0x10000 && p < 0x7FFFFFFFFFFF; };
+            uintptr_t prim = rpm<uintptr_t>(self_ptr + 0x1C0);
+            printf("\n[5] +0x1C0 (PrimitiveModel) = %016llX\n", (unsigned long long)prim);
+            if (prim && heap_ok(prim)) {
+                printf("    raw PrimitiveModel qwords:\n");
+                for (int i = 0; i < 6; ++i) {
+                    uintptr_t v = rpm<uintptr_t>(prim + i * 8);
                     printf("    +0x%02X = %016llX\n", i * 8, (unsigned long long)v);
                 }
-                // try as IPrimitiveModel<string>: value might be at +0x10 or +0x18
-                for (int voff : {0x10, 0x18, 0x20}) {
-                    uintptr_t sp = rpm<uintptr_t>(nick + voff);
-                    if (sp > 0x10000 && sp < 0x7FFFFFFFFFFF) {
+
+                // 2-hop: PrimitiveModel+off → Il2CppString directly
+                printf("    --- 2-hop tests ---\n");
+                for (int off : {0x10, 0x18, 0x20}) {
+                    uintptr_t sp = rpm<uintptr_t>(prim + off);
+                    if (sp && heap_ok(sp)) {
                         int32_t slen = rpm<int32_t>(sp + 0x10);
                         if (slen > 0 && slen < 64) {
                             wchar_t wbuf[64]{};
                             read_mem(sp + 0x14, wbuf, slen * 2);
                             char nbuf[128]{};
                             WideCharToMultiByte(CP_UTF8, 0, wbuf, slen, nbuf, 127, nullptr, nullptr);
-                            printf("    +0x%02X -> str_ptr=%016llX  len=%d  str=\"%s\"\n",
-                                voff, (unsigned long long)sp, slen, nbuf);
+                            printf("    2hop prim+0x%02X -> %016llX  len=%d  str=\"%s\"\n",
+                                off, (unsigned long long)sp, slen, nbuf);
+                        } else {
+                            printf("    2hop prim+0x%02X -> %016llX  len=%d  (bad len)\n",
+                                off, (unsigned long long)sp, slen);
+                        }
+                    }
+                }
+
+                // 3-hop: PrimitiveModel+0x10 → _data, _data+off → Il2CppString
+                uintptr_t data = rpm<uintptr_t>(prim + 0x10);
+                printf("    --- 3-hop tests (data=%016llX) ---\n", (unsigned long long)data);
+                if (data && heap_ok(data)) {
+                    printf("    raw _data qwords:\n");
+                    for (int i = 0; i < 6; ++i) {
+                        uintptr_t v = rpm<uintptr_t>(data + i * 8);
+                        printf("      +0x%02X = %016llX\n", i * 8, (unsigned long long)v);
+                    }
+                    for (int off : {0x10, 0x18, 0x20}) {
+                        uintptr_t sp = rpm<uintptr_t>(data + off);
+                        if (sp && heap_ok(sp)) {
+                            int32_t slen = rpm<int32_t>(sp + 0x10);
+                            if (slen > 0 && slen < 64) {
+                                wchar_t wbuf[64]{};
+                                read_mem(sp + 0x14, wbuf, slen * 2);
+                                char nbuf[128]{};
+                                WideCharToMultiByte(CP_UTF8, 0, wbuf, slen, nbuf, 127, nullptr, nullptr);
+                                printf("    3hop data+0x%02X -> %016llX  len=%d  str=\"%s\"\n",
+                                    off, (unsigned long long)sp, slen, nbuf);
+                            } else {
+                                printf("    3hop data+0x%02X -> %016llX  len=%d  (bad len)\n",
+                                    off, (unsigned long long)sp, slen);
+                            }
                         }
                     }
                 }

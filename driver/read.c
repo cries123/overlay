@@ -1,9 +1,5 @@
-#include <ntddk.h>
+#include <ntifs.h>
 #include <intrin.h>
-
-NTKERNELAPI NTSTATUS PsLookupProcessByProcessId(
-    HANDLE    ProcessId,
-    PEPROCESS *Process);
 
 NTKERNELAPI NTSTATUS MmCopyVirtualMemory(
     PEPROCESS SourceProcess,
@@ -18,26 +14,12 @@ NTKERNELAPI NTSTATUS IoCreateDriver(
     PUNICODE_STRING      DriverName,
     PDRIVER_INITIALIZE   InitializationFunction);
 
-NTSYSAPI NTSTATUS NTAPI ZwAllocateVirtualMemory(
-    HANDLE    ProcessHandle,
-    PVOID     *BaseAddress,
-    ULONG_PTR ZeroBits,
-    PSIZE_T   RegionSize,
-    ULONG     AllocationType,
-    ULONG     Protect);
-
 NTSYSAPI NTSTATUS NTAPI ZwProtectVirtualMemory(
     HANDLE    ProcessHandle,
     PVOID     *BaseAddress,
     PSIZE_T   RegionSize,
     ULONG     NewProtect,
     PULONG    OldProtect);
-
-NTSYSAPI NTSTATUS NTAPI ZwFreeVirtualMemory(
-    HANDLE    ProcessHandle,
-    PVOID     *BaseAddress,
-    PSIZE_T   RegionSize,
-    ULONG     FreeType);
 
 #define DEVICE_NAME  L"\\Device\\RdrSync"
 #define SYMLINK_NAME L"\\GLOBAL??\\RdrSync"
