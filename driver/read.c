@@ -256,11 +256,7 @@ static NTSTATUS HandleExecStub(PIRP Irp, PIO_STACK_LOCATION Stack, PULONG_PTR By
             status = GetExceptionCode();
         }
 
-        if (smep || smap)
-            __writecr4(cr4);
-        _enable();
-
-        /* copy output to SystemBuffer while still attached */
+        /* copy output while SMAP is still cleared — outVa is user VA */
         if (NT_SUCCESS(status)) {
             __try {
                 RtlCopyMemory(Irp->AssociatedIrp.SystemBuffer, outVa, outputSize);
@@ -269,6 +265,10 @@ static NTSTATUS HandleExecStub(PIRP Irp, PIO_STACK_LOCATION Stack, PULONG_PTR By
                 status = GetExceptionCode();
             }
         }
+
+        if (smep || smap)
+            __writecr4(cr4);
+        _enable();
 
         KeUnstackDetachProcess(&apcState);
     }
