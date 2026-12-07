@@ -1,6 +1,5 @@
 #pragma once
 #include "projection.h"
-#include "crypt.h"
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <dcomp.h>
@@ -72,14 +71,12 @@ struct Overlay {
         POINT pt{}; ClientToScreen(target, &pt);
         last_w = rc.right; last_h = rc.bottom;
 
-        wchar_t wc_name[16];
-        { auto* s = WENC(L"Win32Host"); for (int i = 0; i < 16; ++i) { wc_name[i] = s[i]; if (!s[i]) break; } }
         WNDCLASSEXW wc{ .cbSize = sizeof(wc), .lpfnWndProc = wnd_proc,
-            .hInstance = hinst, .lpszClassName = wc_name };
+            .hInstance = hinst, .lpszClassName = L"Win32Host" };
         RegisterClassExW(&wc);
         hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-            wc_name, nullptr, WS_POPUP,
+            L"Win32Host", nullptr, WS_POPUP,
             pt.x, pt.y, last_w, last_h, nullptr, nullptr, hinst, nullptr);
         printf("[i] hwnd=%p  %dx%d\n", (void*)hwnd, last_w, last_h); fflush(stdout);
 
@@ -138,7 +135,7 @@ struct Overlay {
         auto& io = ImGui::GetIO();
         io.IniFilename = nullptr;
         io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
-        io.Fonts->AddFontFromFileTTF(ENC("C:\\Windows\\Fonts\\consola.ttf"), 14.0f);
+        io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\consola.ttf", 14.0f);
         ImGui::StyleColorsDark();
         ImGui_ImplWin32_Init(hwnd);
         ImGui_ImplDX11_Init(dev.Get(), ctx.Get());

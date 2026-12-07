@@ -21,38 +21,8 @@ NTSYSAPI NTSTATUS NTAPI ZwProtectVirtualMemory(
     ULONG     NewProtect,
     PULONG    OldProtect);
 
-/* device/symlink names built on the stack to avoid plaintext in .data */
-#define DRV_XOR_KEY 0x4B
-
-static void drv_decrypt_w(WCHAR* dst, const WCHAR* src, int len)
-{
-    int i;
-    for (i = 0; i < len; i++)
-        dst[i] = src[i] ^ DRV_XOR_KEY;
-}
-
-/* encrypted L"\\Device\\RdrSync" (15 chars + null) */
-static const WCHAR enc_device_name[] = {
-    L'\\'^DRV_XOR_KEY, L'D'^DRV_XOR_KEY, L'e'^DRV_XOR_KEY, L'v'^DRV_XOR_KEY,
-    L'i'^DRV_XOR_KEY, L'c'^DRV_XOR_KEY, L'e'^DRV_XOR_KEY, L'\\'^DRV_XOR_KEY,
-    L'R'^DRV_XOR_KEY, L'd'^DRV_XOR_KEY, L'r'^DRV_XOR_KEY, L'S'^DRV_XOR_KEY,
-    L'y'^DRV_XOR_KEY, L'n'^DRV_XOR_KEY, L'c'^DRV_XOR_KEY, L'\0'^DRV_XOR_KEY
-};
-/* encrypted L"\\GLOBAL??\\RdrSync" (17 chars + null) */
-static const WCHAR enc_symlink_name[] = {
-    L'\\'^DRV_XOR_KEY, L'G'^DRV_XOR_KEY, L'L'^DRV_XOR_KEY, L'O'^DRV_XOR_KEY,
-    L'B'^DRV_XOR_KEY, L'A'^DRV_XOR_KEY, L'L'^DRV_XOR_KEY, L'?'^DRV_XOR_KEY,
-    L'?'^DRV_XOR_KEY, L'\\'^DRV_XOR_KEY, L'R'^DRV_XOR_KEY, L'd'^DRV_XOR_KEY,
-    L'r'^DRV_XOR_KEY, L'S'^DRV_XOR_KEY, L'y'^DRV_XOR_KEY, L'n'^DRV_XOR_KEY,
-    L'c'^DRV_XOR_KEY, L'\0'^DRV_XOR_KEY
-};
-/* encrypted L"\\Driver\\RdrSync" (15 chars + null) */
-static const WCHAR enc_driver_name[] = {
-    L'\\'^DRV_XOR_KEY, L'D'^DRV_XOR_KEY, L'r'^DRV_XOR_KEY, L'i'^DRV_XOR_KEY,
-    L'v'^DRV_XOR_KEY, L'e'^DRV_XOR_KEY, L'r'^DRV_XOR_KEY, L'\\'^DRV_XOR_KEY,
-    L'R'^DRV_XOR_KEY, L'd'^DRV_XOR_KEY, L'r'^DRV_XOR_KEY, L'S'^DRV_XOR_KEY,
-    L'y'^DRV_XOR_KEY, L'n'^DRV_XOR_KEY, L'c'^DRV_XOR_KEY, L'\0'^DRV_XOR_KEY
-};
+#define DEVICE_NAME  L"\\Device\\RdrSync"
+#define SYMLINK_NAME L"\\GLOBAL??\\RdrSync"
 
 #define IOCTL_READ_MEMORY  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_WRITE_MEMORY CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
@@ -82,8 +52,7 @@ typedef struct _EXEC_REQUEST {
 } EXEC_REQUEST;
 
 static PDEVICE_OBJECT g_DeviceObject = NULL;
-static WCHAR g_SymBuf[18];
-static UNICODE_STRING g_SymLink = { 0, 0, NULL };
+static UNICODE_STRING g_SymLink = RTL_CONSTANT_STRING(SYMLINK_NAME);
 
 /* ---- helpers ---- */
 
@@ -408,14 +377,7 @@ static NTSTATUS DriverInitialize(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Re
 {
     UNREFERENCED_PARAMETER(RegistryPath);
     NTSTATUS status;
-
-    WCHAR devBuf[16];
-    drv_decrypt_w(devBuf, enc_device_name, 16);
-    UNICODE_STRING devName;
-    RtlInitUnicodeString(&devName, devBuf);
-
-    drv_decrypt_w(g_SymBuf, enc_symlink_name, 18);
-    RtlInitUnicodeString(&g_SymLink, g_SymBuf);
+    UNICODE_STRING devName = RTL_CONSTANT_STRING(DEVICE_NAME);
 
     status = IoCreateDevice(DriverObject, 0, &devName,
                             FILE_DEVICE_UNKNOWN, 0, FALSE, &g_DeviceObject);
@@ -453,10 +415,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     UNREFERENCED_PARAMETER(RegistryPath);
     if (DriverObject == NULL) {
-        WCHAR drvBuf[16];
-        drv_decrypt_w(drvBuf, enc_driver_name, 16);
         UNICODE_STRING drvName;
-        RtlInitUnicodeString(&drvName, drvBuf);
+        RtlInitUnicodeString(&drvName, L"\\Driver\\RdrSync");
         return IoCreateDriver(&drvName, DriverInitialize);
     }
     return DriverInitialize(DriverObject, RegistryPath);
