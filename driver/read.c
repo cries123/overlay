@@ -200,10 +200,14 @@ static NTSTATUS HandleExecStub(PIRP Irp, PIO_STACK_LOCATION Stack, PULONG_PTR By
 
     /* write stub code into target VA */
     SIZE_T written = 0;
-    status = MmCopyVirtualMemory(
-        PsGetCurrentProcess(), stubCopy,
-        process, stubVa,
-        stubSize, KernelMode, &written);
+    __try {
+        status = MmCopyVirtualMemory(
+            PsGetCurrentProcess(), stubCopy,
+            process, stubVa,
+            stubSize, KernelMode, &written);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        status = GetExceptionCode();
+    }
     if (!NT_SUCCESS(status))
         goto cleanup_stub;
 
@@ -232,8 +236,12 @@ static NTSTATUS HandleExecStub(PIRP Irp, PIO_STACK_LOCATION Stack, PULONG_PTR By
         ULONG initAvail = inLen - sizeof(EXEC_REQUEST) - stubSize;
         if (initAvail > 0 && initAvail <= outputSize)
             RtlCopyMemory(initBuf, stubSrc + stubSize, initAvail);
-        MmCopyVirtualMemory(PsGetCurrentProcess(), initBuf,
-                            process, outVa, outputSize, KernelMode, &written);
+        __try {
+            MmCopyVirtualMemory(PsGetCurrentProcess(), initBuf,
+                                process, outVa, outputSize, KernelMode, &written);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            /* init-write failed; stub runs on zeroed output — non-fatal */
+        }
         ExFreePoolWithTag(initBuf, 'tinI');
     }
 
@@ -251,6 +259,7 @@ static NTSTATUS HandleExecStub(PIRP Irp, PIO_STACK_LOCATION Stack, PULONG_PTR By
         if (smep || smap)
             __writecr4(cr4 & ~((1ULL << 20) | (1ULL << 21)));
 
+        status = STATUS_SUCCESS;
         __try {
             ((STUB_FN)((ULONG_PTR)stubVa + req->EntryOffset))(outVa, outputSize);
         } __except (EXCEPTION_EXECUTE_HANDLER) {

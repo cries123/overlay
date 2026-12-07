@@ -137,9 +137,16 @@ static void draw_menu() {
 constexpr auto TARGET_PROC   = L"ROB RUN.exe";
 constexpr auto TARGET_MODULE = L"GameAssembly.dll";
 
-constexpr ptrdiff_t RVA_WORLD_ENTITIES     = 0x81D0710;  // stale — debug/chain probe only
-constexpr ptrdiff_t RVA_BATTLE_CAMERA      = 0x81CB420;  // stale — debug/chain probe only
-constexpr ptrdiff_t RVA_BATTLE_CHAR_SELF   = 0x8196748;  // stale — debug/chain probe only
+// Static-field RVAs — discovered at runtime by scanning .data for class names
+static ptrdiff_t RVA_WORLD_ENTITIES    = 0;
+static ptrdiff_t RVA_BATTLE_CAMERA     = 0;
+static ptrdiff_t RVA_BATTLE_CHAR_SELF  = 0;
+
+// Phase 1 results (class pointers) + .data info for Phase 2 re-scans
+static uintptr_t g_cls_wem = 0, g_cls_cam = 0, g_cls_char = 0;
+static uintptr_t g_data_base_abs = 0;
+static uint32_t  g_data_sz = 0;
+static uintptr_t g_wem_live = 0;
 
 constexpr ptrdiff_t OFF_BATTLE_CHARS       = 0x18;  // WorldEntitiesModel._battleCharacters
 
@@ -1032,224 +1039,228 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int) {
         return in_mod;
     };
 
+    // --- runtime class-name scanner: discover static-field RVAs from .data ---
     bool rva_entities_ok = false, rva_camera_ok = false, rva_self_ok = false;
-    printf("\n=== STATIC RVA VALIDATION ===\n");
-    printf("[i] module: %016llX..%016llX\n",
-        (unsigned long long)base, (unsigned long long)mod_end);
-    rva_entities_ok = validate_static("WorldEntitiesModel", RVA_WORLD_ENTITIES);
-    rva_camera_ok   = validate_static("BattleCameraModel",  RVA_BATTLE_CAMERA);
-    rva_self_ok     = validate_static("BattleCharSelf",     RVA_BATTLE_CHAR_SELF);
-    printf("===\n\n");
-
-    // --- self-object probe ---
-    if (rva_self_ok) {
-        uintptr_t self_ptr = rpm<uintptr_t>(base + RVA_BATTLE_CHAR_SELF);
-        int32_t id_val = rpm<int32_t>(self_ptr + 0x38);
-        uintptr_t nick_ptr = rpm<uintptr_t>(self_ptr + 0x1C0);
-        printf("=== SELF-OBJECT PROBE ===\n");
-        printf("  self_ptr   = %016llX\n", (unsigned long long)self_ptr);
-        printf("  +0x38 (Id) = %d  (expect small int)\n", id_val);
-        printf("  +0x1C0 (Nickname ptr) = %016llX", (unsigned long long)nick_ptr);
-        if (plausible(nick_ptr)) {
-            char nick[64]{};
-            uintptr_t str_buf = nick_ptr + 0x14;
-            for (int i = 0; i < 31; ++i) {
-                uint16_t ch = rpm<uint16_t>(str_buf + i * 2);
-                if (!ch) break;
-                nick[i] = (ch < 128) ? (char)ch : '?';
-            }
-            printf("  str=\"%s\"", nick);
-        } else {
-            printf("  BAD (not a pointer)");
-        }
-        printf("\n===\n\n");
-    }
-    fflush(stdout);
-
-    // --- resolved RVA (updated by fresh Cpp2IL dump) ---
-    ptrdiff_t resolved_entities_rva = RVA_WORLD_ENTITIES;
-
-    if (!rva_entities_ok) {
-        printf("[!] entity draw disabled — no valid WorldEntitiesModel RVA\n");
-        fflush(stdout);
-    }
-
-    // --- .data shape scanner for WorldEntitiesModel ---
-    if (debug) {
-        printf("\n=== .DATA SHAPE SCANNER ===\n");
+    ptrdiff_t resolved_entities_rva = 0;
+    {
+        printf("\n=== RUNTIME RVA SCANNER ===\n");
+        printf("[i] module: %016llX..%016llX\n",
+            (unsigned long long)base, (unsigned long long)mod_end);
 
         IMAGE_DOS_HEADER dos{};
         read_mem(base, &dos, sizeof(dos));
         IMAGE_NT_HEADERS64 nt{};
         read_mem(base + dos.e_lfanew, &nt, sizeof(nt));
-
         uintptr_t sec_tbl = base + dos.e_lfanew + sizeof(IMAGE_NT_HEADERS64);
-        uintptr_t data_rva = 0;
+        uintptr_t data_base = 0;
         uint32_t  data_sz  = 0;
         for (WORD s = 0; s < nt.FileHeader.NumberOfSections; ++s) {
             IMAGE_SECTION_HEADER sh{};
             read_mem(sec_tbl + s * sizeof(sh), &sh, sizeof(sh));
             if (memcmp(sh.Name, ".data", 5) == 0) {
-                data_rva = sh.VirtualAddress;
-                data_sz  = sh.Misc.VirtualSize;
+                data_base = sh.VirtualAddress;
+                data_sz   = sh.Misc.VirtualSize;
                 break;
             }
         }
-
-        if (!data_rva) {
+        if (!data_base) {
             printf("[!] .data section not found\n");
         } else {
             printf("[+] .data RVA=0x%llX  size=0x%X\n",
-                (unsigned long long)data_rva, data_sz);
+                (unsigned long long)data_base, data_sz);
 
-            constexpr uintptr_t HEAP_LO = 0x0000010000000000ULL;
-            constexpr uintptr_t HEAP_HI = 0x00007FFFFFFFFFFFULL;
-
-            auto read_cstr = [&](uintptr_t addr, char* out,
-                                 int maxlen) -> bool {
-                memset(out, 0, maxlen);
-                if (addr < 0x10000 || addr > HEAP_HI) return false;
-                char buf[128]{};
-                if (!read_mem(addr, buf, 127)) return false;
-                for (int i = 0; i < maxlen - 1 && i < 127; ++i) {
-                    if (buf[i] == 0) break;
-                    if (buf[i] < 0x20 || buf[i] > 0x7E) {
-                        out[0] = 0; return false;
-                    }
-                    out[i] = buf[i];
-                }
-                return out[0] != 0;
+            // Phase 1: find TypeInfo slots → class pointers
+            const char* target_names[] = {
+                "WorldEntitiesModel", "BattleCameraModel", "BattleCharacterModel"
             };
+            uintptr_t target_cls[3] = {};
+            constexpr int NTARGETS = 3;
 
-            // --- resolve WEM class pointer from TypeInfo ---
-            constexpr ptrdiff_t TI_WEM_RAW = 0x8247188;
-            ptrdiff_t ti_rva = TI_WEM_RAW;
-            if (ti_rva >= 0x80000000LL) ti_rva -= 0x80000000LL;
+            constexpr size_t CHUNK = 1 << 20;
+            auto* cbuf = (uint8_t*)malloc(CHUNK);
+            int found_cls = 0;
 
-            uintptr_t wem_cls = rpm<uintptr_t>(base + ti_rva);
-            printf("\n[WEM] TypeInfo RVA=0x%llX  cls=%016llX\n",
-                (unsigned long long)ti_rva,
-                (unsigned long long)wem_cls);
+            printf("[phase1] scanning for class TypeInfo...\n");
+            for (size_t off = 0; off < data_sz && found_cls < NTARGETS; off += CHUNK) {
+                size_t rsz = data_sz - off;
+                if (rsz > CHUNK) rsz = CHUNK;
+                if (!read_mem(base + data_base + off, cbuf, rsz)) continue;
 
-            // verify name at cls+0x10
-            if (wem_cls) {
-                uintptr_t np = rpm<uintptr_t>(wem_cls + 0x10);
-                char wn[128]{};
-                read_cstr(np, wn, 128);
-                printf("[WEM] *(cls+0x10)=%016llX -> \"%s\"\n",
-                    (unsigned long long)np, wn);
-                if (!strstr(wn, "WorldEntitiesModel")) {
-                    printf("[!] name mismatch, aborting scan\n");
-                    wem_cls = 0;
-                } else {
-                    printf("[+] CONFIRMED WorldEntitiesModel"
-                           " class=%016llX\n",
-                        (unsigned long long)wem_cls);
-                }
-            }
-            // --- scan .data for UnityEntry TypeInfo ---
-            uintptr_t ue_cls = 0;
-            {
-                printf("\n[UE] scanning .data for UnityEntry TypeInfo...\n");
-                constexpr size_t CHUNK = 1 << 20;
-                auto* sbuf = (uint8_t*)malloc(CHUNK);
-                for (size_t off = 0; off < data_sz && !ue_cls; off += CHUNK) {
-                    size_t rsz = data_sz - off;
-                    if (rsz > CHUNK) rsz = CHUNK;
-                    if (!read_mem(base + data_rva + off, sbuf, rsz)) continue;
-                    for (size_t k = 0; k + 8 <= rsz && !ue_cls; k += 8) {
-                        uintptr_t v = 0;
-                        memcpy(&v, sbuf + k, 8);
-                        if (v < 0x10000 || v > 0x7FFFFFFFFFFF) continue;
-                        uintptr_t np2 = rpm<uintptr_t>(v + 0x10);
-                        char cn[64] = {};
-                        if (read_cstr(np2, cn, 64) && strcmp(cn, "UnityEntry") == 0) {
-                            ue_cls = v;
-                            printf("[UE] TypeInfo RVA=0x%llX  cls=0x%llX\n",
-                                (unsigned long long)(data_rva + off + k),
-                                (unsigned long long)ue_cls);
-                            uintptr_t sf_b8 = rpm<uintptr_t>(ue_cls + 0xB8);
-                            uintptr_t sf_c8 = rpm<uintptr_t>(ue_cls + 0xC8);
-                            printf("[UE] statics: +0xB8=0x%llX  +0xC8=0x%llX\n",
-                                (unsigned long long)sf_b8, (unsigned long long)sf_c8);
-                        }
+                for (size_t k = 0; k + 8 <= rsz; k += 8) {
+                    uintptr_t v = 0;
+                    memcpy(&v, cbuf + k, 8);
+                    if (!PL(v) || (v & 7)) continue;
+
+                    uintptr_t np = rpm<uintptr_t>(v + 0x10);
+                    if (!PL(np)) continue;
+                    char cn[64] = {};
+                    if (!ascii_at(np, cn, sizeof(cn)) || strlen(cn) < 4) continue;
+
+                    for (int t = 0; t < NTARGETS; t++) {
+                        if (target_cls[t]) continue;
+                        if (strcmp(cn, target_names[t]) != 0) continue;
+                        target_cls[t] = v;
+                        printf("[+] %s  TypeInfo=.data+0x%llX  cls=0x%llX\n",
+                            target_names[t],
+                            (unsigned long long)(data_base + off + k),
+                            (unsigned long long)v);
+                        found_cls++;
                     }
                 }
-                free(sbuf);
-                if (!ue_cls) printf("[UE] UnityEntry TypeInfo not found\n");
             }
-            fflush(stdout);
+            printf("[phase1] found %d/%d classes\n", found_cls, NTARGETS);
 
-            // --- scan .data for static slot by class match ---
-            if (wem_cls) {
-                printf("\n=== CLASS-MATCH SCAN ===\n");
+            // store globally for frame-loop Phase 2 re-scans
+            g_cls_wem  = target_cls[0];
+            g_cls_cam  = target_cls[1];
+            g_cls_char = target_cls[2];
+            g_data_base_abs = base + data_base;
+            g_data_sz = data_sz;
 
-                constexpr size_t CHUNK = 1 << 20;
-                auto* cbuf = (uint8_t*)malloc(CHUNK);
-                int found = 0;
+            // verify: re-read each class name to confirm (not Enum`1)
+            for (int t = 0; t < NTARGETS; t++) {
+                if (!target_cls[t]) continue;
+                uintptr_t np = rpm<uintptr_t>(target_cls[t] + 0x10);
+                char vn[64] = {};
+                ascii_at(np, vn, sizeof(vn));
+                bool match = strcmp(vn, target_names[t]) == 0;
+                printf("[verify] %s cls=0x%llX name=\"%s\" %s\n",
+                    target_names[t], (unsigned long long)target_cls[t],
+                    vn, match ? "OK" : "MISMATCH");
+                if (!match) target_cls[t] = 0;
+            }
 
+            // Phase 2: scan for instance slots (heap ptrs whose klass matches)
+            auto run_phase2 = [&]() -> int {
+                int found_inst = 0;
+                uintptr_t cls_arr[] = { g_cls_wem, g_cls_cam, g_cls_char };
+                ptrdiff_t* rva_arr[] = { &RVA_WORLD_ENTITIES, &RVA_BATTLE_CAMERA, &RVA_BATTLE_CHAR_SELF };
+                bool* ok_arr[] = { &rva_entities_ok, &rva_camera_ok, &rva_self_ok };
                 for (size_t off = 0; off < data_sz; off += CHUNK) {
                     size_t rsz = data_sz - off;
                     if (rsz > CHUNK) rsz = CHUNK;
-                    if (!read_mem(base + data_rva + off, cbuf, rsz))
-                        continue;
-
-                    size_t nqw = rsz / 8;
-                    auto* qw = (uint64_t*)cbuf;
-                    for (size_t q = 0; q < nqw; ++q) {
-                        uintptr_t v = qw[q];
-                        if (v < HEAP_LO || v > HEAP_HI) continue;
-                        uint64_t obj_cls = rpm<uint64_t>(v);
-                        if (obj_cls != wem_cls) continue;
-
-                        ptrdiff_t slot =
-                            (ptrdiff_t)(data_rva + off + q * 8);
-
-                        // v+0x18 = _battleCharacters (Dictionary)
-                        uintptr_t dict = rpm<uintptr_t>(v + 0x18);
-                        int32_t dcnt18 = 0, dcnt20 = 0;
-                        bool heap_ok = dict >= HEAP_LO
-                                       && dict <= HEAP_HI;
-                        if (heap_ok) {
-                            dcnt18 = rpm<int32_t>(dict + 0x18);
-                            dcnt20 = rpm<int32_t>(dict + 0x20);
-                        }
-
-                        bool valid = heap_ok
-                            && ((dcnt18 >= 1 && dcnt18 <= 512)
-                             || (dcnt20 >= 1 && dcnt20 <= 512));
-
-                        printf("[MATCH] rva=0x%08llX  v=%016llX"
-                               "  dict=%016llX  cnt@18=%d  cnt@20=%d"
-                               "  %s\n",
-                            (unsigned long long)slot,
-                            (unsigned long long)v,
-                            (unsigned long long)dict,
-                            dcnt18, dcnt20,
-                            valid ? "VALID" : "rejected");
-
-                        if (valid) {
-                            resolved_entities_rva = slot;
-                            rva_entities_ok = true;
-                            ++found;
+                    if (!read_mem(base + data_base + off, cbuf, rsz)) continue;
+                    for (size_t k = 0; k + 8 <= rsz; k += 8) {
+                        uintptr_t v = 0;
+                        memcpy(&v, cbuf + k, 8);
+                        if (!PL(v) || (v & 7)) continue;
+                        if (v >= base && v < mod_end) continue;
+                        uintptr_t obj_cls = rpm<uintptr_t>(v);
+                        for (int t = 0; t < NTARGETS; t++) {
+                            if (!cls_arr[t] || *ok_arr[t]) continue;
+                            if (obj_cls != cls_arr[t]) continue;
+                            ptrdiff_t rva = (ptrdiff_t)(data_base + off + k);
+                            *rva_arr[t] = rva;
+                            *ok_arr[t] = true;
+                            printf("[+] %s  SF_RVA=0x%08llX  obj=0x%llX\n",
+                                target_names[t], (unsigned long long)rva, (unsigned long long)v);
+                            found_inst++;
                         }
                     }
                 }
+                return found_inst;
+            };
 
-                free(cbuf);
-                printf("[scan] found %d valid static slots\n",
-                    found);
-                if (rva_entities_ok)
-                    printf("[+] ADOPTED rva=0x%08llX\n",
-                        (unsigned long long)resolved_entities_rva);
-            } else {
-                printf("[!] WEM class not confirmed,"
-                       " skipping scan\n");
+            printf("[phase2] scanning for instance slots...\n");
+            int found_inst = run_phase2();
+            free(cbuf);
+
+            if (rva_entities_ok) resolved_entities_rva = RVA_WORLD_ENTITIES;
+            printf("[scan] found %d/%d classes, %d/%d instances\n",
+                found_cls, NTARGETS, found_inst, NTARGETS);
+        }
+        printf("===\n\n");
+        fflush(stdout);
+    }
+
+    if (!rva_entities_ok)
+        printf("[!] entity draw disabled — no valid WorldEntitiesModel RVA\n");
+
+    // --- heap instance scanner (VirtualQueryEx + 4KB page scan) ---
+    if (g_cls_wem && !g_wem_live) {
+        printf("\n=== HEAP INSTANCE SCAN ===\n");
+
+        HANDLE qh_scan = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, g_pid);
+        if (!qh_scan) qh_scan = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, g_pid);
+
+        constexpr size_t PAGE = 4096;
+        auto* hbuf = (uint8_t*)malloc(PAGE);
+        uint64_t wem_found = 0;
+        uint64_t cam_found = 0;
+        int chars_found = 0;
+        uint64_t bytes_scanned = 0;
+        DWORD t0 = GetTickCount();
+
+        MEMORY_BASIC_INFORMATION mbi{};
+        uintptr_t addr = 0x10000;
+        while (addr < 0x7FFFFFFFFFFF && !wem_found) {
+            if (!VirtualQueryEx(qh_scan, (LPCVOID)addr, &mbi, sizeof(mbi)))
+                break;
+            uintptr_t region_end = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+
+            // skip non-committed, non-private, guard pages
+            if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE ||
+                (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
+                addr = region_end;
+                continue;
             }
 
-            printf("===\n\n");
-            fflush(stdout);
+            // scan this committed region page by page
+            for (uintptr_t pg = (uintptr_t)mbi.BaseAddress; pg < region_end && !wem_found; pg += PAGE) {
+                if (!read_mem(pg, hbuf, PAGE)) continue;
+                bytes_scanned += PAGE;
+                for (size_t i = 0; i + 8 <= PAGE; i += 8) {
+                    uint64_t v = 0;
+                    memcpy(&v, hbuf + i, 8);
+
+                    if (v == g_cls_wem && !wem_found) {
+                        uint64_t obj = pg + i;
+                        uint64_t dict = rpm<uint64_t>((uintptr_t)(obj + 0x18));
+                        if (PL(dict)) {
+                            int32_t cnt = rpm<int32_t>((uintptr_t)(dict + 0x20));
+                            if (cnt >= 0 && cnt <= 512) {
+                                wem_found = obj;
+                                printf("[heap] WEM @ 0x%llX  dict=0x%llX  count=%d  (%.1fs, %.0f MB scanned)\n",
+                                    (unsigned long long)obj, (unsigned long long)dict, cnt,
+                                    (GetTickCount() - t0) / 1000.0, bytes_scanned / 1048576.0);
+                            }
+                        }
+                    }
+                    if (v == g_cls_cam && !cam_found) {
+                        uint64_t obj = pg + i;
+                        float px = rpm<float>((uintptr_t)(obj + 0x10));
+                        float py = rpm<float>((uintptr_t)(obj + 0x14));
+                        float pz = rpm<float>((uintptr_t)(obj + 0x18));
+                        float mag = sqrtf(px*px + py*py + pz*pz);
+                        if (mag > 0.5f) {
+                            cam_found = obj;
+                            printf("[heap] CAM @ 0x%llX  pos=(%.1f,%.1f,%.1f)  (%.1fs)\n",
+                                (unsigned long long)obj, px, py, pz,
+                                (GetTickCount() - t0) / 1000.0);
+                        }
+                    }
+                    if (v == g_cls_char) chars_found++;
+                }
+            }
+            addr = region_end;
         }
+        free(hbuf);
+        if (qh_scan) CloseHandle(qh_scan);
+
+        DWORD elapsed = GetTickCount() - t0;
+        printf("[heap] done in %.1fs (%.0f MB): wem=%s cam=%s chars=%d\n",
+            elapsed / 1000.0, bytes_scanned / 1048576.0,
+            wem_found ? "FOUND" : "none",
+            cam_found ? "FOUND" : "none",
+            chars_found);
+
+        if (wem_found) {
+            g_wem_live = (uintptr_t)wem_found;
+            g_live_valid = true;
+            if (cam_found) g_live.out[6] = cam_found;
+        }
+        printf("===\n\n");
+        fflush(stdout);
     }
 
     // --- GOM chain resolver (pure external reads, no injection) ---
@@ -1595,14 +1606,55 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int) {
             }
         }
 
+        // --- Phase 2 re-scan: discover instance slots periodically ---
+        if (use_self && g_cls_wem && !rva_entities_ok && frame_num > 0 && frame_num % 300 == 0) {
+            constexpr size_t CHUNK2 = 1 << 20;
+            auto* buf2 = (uint8_t*)malloc(CHUNK2);
+            if (buf2 && g_data_base_abs && g_data_sz) {
+                uintptr_t cls_arr[] = { g_cls_wem, g_cls_cam, g_cls_char };
+                ptrdiff_t* rva_arr[] = { &RVA_WORLD_ENTITIES, &RVA_BATTLE_CAMERA, &RVA_BATTLE_CHAR_SELF };
+                bool* ok_arr[] = { &rva_entities_ok, &rva_camera_ok, &rva_self_ok };
+                const char* names[] = { "WorldEntitiesModel", "BattleCameraModel", "BattleCharacterModel" };
+                int found2 = 0;
+                for (size_t off = 0; off < g_data_sz; off += CHUNK2) {
+                    size_t rsz = g_data_sz - off;
+                    if (rsz > CHUNK2) rsz = CHUNK2;
+                    if (!read_mem(g_data_base_abs + off, buf2, rsz)) continue;
+                    for (size_t k = 0; k + 8 <= rsz; k += 8) {
+                        uintptr_t v = 0;
+                        memcpy(&v, buf2 + k, 8);
+                        if (!PL(v) || (v & 7)) continue;
+                        if (v >= base && v < mod_end) continue;
+                        uintptr_t obj_cls = rpm<uintptr_t>(v);
+                        for (int t = 0; t < 3; t++) {
+                            if (!cls_arr[t] || *ok_arr[t]) continue;
+                            if (obj_cls != cls_arr[t]) continue;
+                            ptrdiff_t rva = (ptrdiff_t)((g_data_base_abs - base) + off + k);
+                            *rva_arr[t] = rva;
+                            *ok_arr[t] = true;
+                            printf("[phase2] f=%d %s SF_RVA=0x%08llX obj=0x%llX\n",
+                                frame_num, names[t], (unsigned long long)rva, (unsigned long long)v);
+                            found2++;
+                        }
+                    }
+                }
+                if (found2 > 0) {
+                    resolved_entities_rva = RVA_WORLD_ENTITIES;
+                    printf("[phase2] found %d instances!\n", found2);
+                } else if (debug) {
+                    printf("[phase2] f=%d re-scan: 0 instances (not in battle?)\n", frame_num);
+                }
+            }
+            free(buf2);
+        }
+
         // --- live self+camera probe (every 60 frames, field-truth offsets) ---
         if (use_self && debug && frame_num % 60 == 0) {
-            uintptr_t sp_static = rpm<uintptr_t>(base + RVA_BATTLE_CHAR_SELF);
-            uintptr_t cp = rpm<uintptr_t>(base + RVA_BATTLE_CAMERA);
+            uintptr_t sp_static = RVA_BATTLE_CHAR_SELF ? rpm<uintptr_t>(base + RVA_BATTLE_CHAR_SELF) : 0;
+            uintptr_t cp = RVA_BATTLE_CAMERA ? rpm<uintptr_t>(base + RVA_BATTLE_CAMERA) : 0;
 
             // --- reverse-chain: camera → BattleModel → WEM → dict (once) ---
             static uintptr_t g_battle_model = 0;
-            static uintptr_t g_wem_live = 0;
             if (!g_battle_model && cp && plausible(cp) && frame_num % 300 == 0) {
                 printf("[chain] searching for BattleModel via camera 0x%llX...\n",
                     (unsigned long long)cp);
@@ -1653,35 +1705,45 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int) {
 
             // --- walk _battleCharacters dict from live WEM ---
             if (g_wem_live && frame_num % 60 == 0) {
+                uintptr_t wem_check = rpm<uintptr_t>(g_wem_live);
+                if (!wem_check || !plausible(wem_check)) {
+                    g_wem_live = 0; g_battle_model = 0;
+                    if (frame_num % 300 == 0)
+                        printf("[dict] WEM stale, will re-scan\n");
+                }
+            }
+            if (g_wem_live && frame_num % 60 == 0) {
                 uintptr_t dict = rpm<uintptr_t>(g_wem_live + 0x18);
+                int32_t count = 0;
+                uintptr_t entries = 0;
+                int matched_id = -1;
                 if (dict && plausible(dict)) {
-                    uintptr_t entries = rpm<uintptr_t>(dict + 0x18);
-                    int32_t count = rpm<int32_t>(dict + 0x20);
-                    if (entries && plausible(entries) && count > 0 && count <= 512) {
-                        if (frame_num % 300 == 0) {
-                            printf("[dict] wem=0x%llX  dict=0x%llX  count=%d  entries=0x%llX\n",
-                                (unsigned long long)g_wem_live, (unsigned long long)dict,
-                                count, (unsigned long long)entries);
+                    entries = rpm<uintptr_t>(dict + 0x18);
+                    count = rpm<int32_t>(dict + 0x20);
+                }
+                if (entries && plausible(entries) && count > 0 && count <= 512) {
+                    for (int i = 0; i < count && i < 64; i++) {
+                        uintptr_t entry = entries + 0x20 + (uintptr_t)i * 24;
+                        uintptr_t bc = rpm<uintptr_t>(entry + 0x10);
+                        if (!bc || !plausible(bc)) continue;
+                        int32_t eid = rpm<int32_t>(bc + 0x38);
+                        uintptr_t t = rpm<uintptr_t>(bc + 0x58);
+                        float px = 0, py = 0, pz = 0;
+                        if (t && plausible(t) && !(t & 7)) {
+                            px = rpm<float>((uintptr_t)(t + 0x10));
+                            py = rpm<float>((uintptr_t)(t + 0x14));
+                            pz = rpm<float>((uintptr_t)(t + 0x18));
                         }
-                        for (int i = 0; i < count && i < 64; i++) {
-                            uintptr_t entry = entries + 0x20 + (uintptr_t)i * 24;
-                            uintptr_t bc = rpm<uintptr_t>(entry + 0x10);
-                            if (!bc || !plausible(bc)) continue;
-                            int32_t eid = rpm<int32_t>(bc + 0x38);
-                            uintptr_t t = rpm<uintptr_t>(bc + 0x58);
-                            float px = 0, py = 0, pz = 0;
-                            if (t && plausible(t) && !(t & 7)) {
-                                px = rpm<float>((uintptr_t)(t + 0x10));
-                                py = rpm<float>((uintptr_t)(t + 0x14));
-                                pz = rpm<float>((uintptr_t)(t + 0x18));
-                            }
-                            if (frame_num % 300 == 0 || (px != 0 || py != 0 || pz != 0)) {
-                                printf("[ent] f=%d [%d] id=%d pos=(%+.1f,%+.1f,%+.1f) bc=0x%llX t=0x%llX\n",
-                                    frame_num, i, eid, px, py, pz,
-                                    (unsigned long long)bc, (unsigned long long)t);
-                            }
+                        if (matched_id < 0 && eid > 0 && eid < 100000)
+                            matched_id = eid;
+                        if (frame_num % 300 == 0 || (px != 0 || py != 0 || pz != 0)) {
+                            printf("[ent] f=%d [%d] id=%d pos=(%+.1f,%+.1f,%+.1f) bc=0x%llX t=0x%llX\n",
+                                frame_num, i, eid, px, py, pz,
+                                (unsigned long long)bc, (unsigned long long)t);
                         }
                     }
+                } else if (count == 0 && frame_num % 300 == 0) {
+                    printf("[dict] count=0 (not in battle yet)\n");
                 }
 
                 // camera inline
@@ -1691,8 +1753,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int) {
                 float fx = rpm<float>(cp + 0x3C);
                 float fy = rpm<float>(cp + 0x40);
                 float fz = rpm<float>(cp + 0x44);
-                printf("[probe] f=%d  cam=(%+.1f,%+.1f,%+.1f) fwd=(%+.2f,%+.2f,%+.2f)\n",
-                    frame_num, cx, cy, cz, fx, fy, fz);
+                printf("[probe] f=%d  dict=%d  matched=%d  cam=(%+.1f,%+.1f,%+.1f) fwd=(%+.2f,%+.2f,%+.2f)\n",
+                    frame_num, count, matched_id, cx, cy, cz, fx, fy, fz);
                 fflush(stdout);
             } else if (frame_num % 300 == 0) {
                 // static fallback diagnostic

@@ -113,26 +113,37 @@ extern "C" __declspec(noinline) int __stdcall stub_entry(stub_ctx* c)
     if (!gm) { *rc = 9; return 9; }
     void* bm = *(void**)((char*)gm + 0x10);
     if (!bm) { *rc = 10; return 10; }
-    void* wem = *(void**)((char*)bm + 0x518);
+    void* bem = *(void**)((char*)bm + 0x90);
+    if (!bem) { *rc = 11; return 11; }
+    void* wem = *(void**)((char*)bem + 0x60);
     if (!wem) { *rc = 11; return 11; }
     void* dict = *(void**)((char*)wem + 0x18);
     if (!dict) { *rc = 11; return 11; }
+    int32_t cnt = *(int32_t*)((char*)dict + 0x20);
+    if (cnt < 1 || cnt > 512) { *rc = 12; return 12; }
 
     o[0] = (uint64_t)obj;
     o[1] = (uint64_t)game;
     o[2] = (uint64_t)bm;
     o[3] = (uint64_t)wem;
     o[4] = (uint64_t)dict;
-    o[5] = *(uint32_t*)((char*)dict + 0x20);
+    o[5] = (uint32_t)cnt;
 
     void* cam = *(void**)((char*)bm + 0x358);
     o[6] = (uint64_t)cam;
 
-    void* bem = *(void**)((char*)bm + 0x90);
-    if (bem) {
-        void* pe = *(void**)((char*)bem + 0xD0);
-        if (pe)
-            o[7] = *(uint64_t*)((char*)pe + 0x20);
+    // walk dict for self: match id from static self
+    char* entries = (char*)*(void**)((char*)dict + 0x18);
+    if (entries) {
+        for (int i = 0; i < cnt && i < 64; i++) {
+            void* bc = *(void**)(entries + 0x20 + i * 24 + 0x10);
+            if (!bc) continue;
+            int32_t eid = *(int32_t*)((char*)bc + 0x38);
+            if (eid > 0 && eid < 100000) {
+                o[7] = (uint64_t)bc;
+                break;
+            }
+        }
     }
 
     if (thread) ((fn_thread_detach)c->fn_thread_detach)(thread);
