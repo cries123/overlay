@@ -87,6 +87,12 @@ static NTSTATUS HandleRead(PIRP Irp, PIO_STACK_LOCATION Stack, PULONG_PTR Bytes)
     KAPC_STATE apcState;
     KeStackAttachProcess(process, &apcState);
 
+    /* clear SMAP/SMEP so kernel can read user-mode pages */
+    ULONG_PTR cr4 = __readcr4();
+    BOOLEAN clearBits = ((cr4 >> 20) & 1) || ((cr4 >> 21) & 1);
+    if (clearBits)
+        __writecr4(cr4 & ~((1ULL << 20) | (1ULL << 21)));
+
     PUCHAR dst = (PUCHAR)Irp->AssociatedIrp.SystemBuffer;
     ULONGLONG src = req->Address;
     ULONG remaining = req->Size;
@@ -110,6 +116,10 @@ static NTSTATUS HandleRead(PIRP Irp, PIO_STACK_LOCATION Stack, PULONG_PTR Bytes)
         src += chunk;
         remaining -= chunk;
     }
+
+    /* always restore cr4 */
+    if (clearBits)
+        __writecr4(cr4);
 
     KeUnstackDetachProcess(&apcState);
     ObDereferenceObject(process);
