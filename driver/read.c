@@ -63,7 +63,7 @@ static NTSTATUS OpenProcessHandle(PEPROCESS Process, PHANDLE Handle)
         PROCESS_ALL_ACCESS, *PsProcessType, KernelMode, Handle);
 }
 
-/* ---- read ---- */
+/* ---- read (attach + per-page copy, fault-tolerant) ---- */
 
 static NTSTATUS HandleRead(PIRP Irp, PIO_STACK_LOCATION Stack, PULONG_PTR Bytes)
 {
@@ -84,19 +84,38 @@ static NTSTATUS HandleRead(PIRP Irp, PIO_STACK_LOCATION Stack, PULONG_PTR Bytes)
     if (!NT_SUCCESS(status))
         return status;
 
+    KAPC_STATE apcState;
+    KeStackAttachProcess(process, &apcState);
+
+    PUCHAR dst = (PUCHAR)Irp->AssociatedIrp.SystemBuffer;
+    ULONGLONG src = req->Address;
+    ULONG remaining = req->Size;
     SIZE_T copied = 0;
-    __try {
-        status = MmCopyVirtualMemory(
-            process, (PVOID)req->Address,
-            PsGetCurrentProcess(), Irp->AssociatedIrp.SystemBuffer,
-            (SIZE_T)req->Size, KernelMode, &copied);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        status = GetExceptionCode();
-        copied = 0;
+
+    while (remaining > 0) {
+        ULONG chunk = remaining;
+        if (chunk > 4096) chunk = 4096;
+
+        __try {
+            RtlCopyMemory(dst + copied, (PVOID)src, chunk);
+            copied += chunk;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            RtlZeroMemory(dst + copied, chunk);
+            copied += chunk;
+            if (remaining == req->Size) {
+                status = GetExceptionCode();
+                break;
+            }
+        }
+        src += chunk;
+        remaining -= chunk;
     }
 
+    KeUnstackDetachProcess(&apcState);
     ObDereferenceObject(process);
+
     *Bytes = copied;
+    if (copied == req->Size) status = STATUS_SUCCESS;
     return status;
 }
 
