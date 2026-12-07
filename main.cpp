@@ -1,5 +1,6 @@
 #include "overlay.h"
 #include "stub.h"
+#include "crypt.h"
 #include <cstdio>
 #include <cmath>
 #include <io.h>
@@ -17,7 +18,7 @@ static void init_console(const wchar_t* log_path = nullptr) {
         FILE* fp = nullptr;
         freopen_s(&fp, "CONOUT$", "w", stdout);
         freopen_s(&fp, "CONOUT$", "w", stderr);
-        SetConsoleTitleW(L"Output");
+        SetConsoleTitleW(WENC(L"Output"));
     }
 }
 
@@ -79,7 +80,7 @@ static void init_ini_path() {
 
 static void load_settings() {
     auto gi = [](const wchar_t* key, int def) {
-        return GetPrivateProfileIntW(L"Config", key, def, g_ini_path);
+        return GetPrivateProfileIntW(WENC(L"Config"), key, def, g_ini_path);
     };
     g_cfg.esp        = gi(L"enabled", 1) != 0;
     g_cfg.box        = gi(L"box", 1) != 0;
@@ -95,7 +96,7 @@ static void load_settings() {
 static void save_settings() {
     auto wi = [](const wchar_t* key, int val) {
         wchar_t buf[16]; swprintf_s(buf, L"%d", val);
-        WritePrivateProfileStringW(L"Config", key, buf, g_ini_path);
+        WritePrivateProfileStringW(WENC(L"Config"), key, buf, g_ini_path);
     };
     wi(L"enabled",     g_cfg.esp);
     wi(L"box",         g_cfg.box);
@@ -111,7 +112,7 @@ static void save_settings() {
 static void draw_menu() {
     ImGui::SetNextWindowSize({280, 320}, ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowPos({100, 100}, ImGuiCond_FirstUseEver);
-    if (ImGui::Begin("Settings", nullptr, ImGuiWindowFlags_NoCollapse)) {
+    if (ImGui::Begin(ENC("Settings"), nullptr, ImGuiWindowFlags_NoCollapse)) {
         ImGui::Checkbox("Enabled", &g_cfg.esp);
         ImGui::Separator();
         ImGui::Checkbox("Box", &g_cfg.box);
@@ -134,8 +135,16 @@ static void draw_menu() {
 
 // ---- Target / Offsets ----
 
-constexpr auto TARGET_PROC   = L"ROB RUN.exe";
-constexpr auto TARGET_MODULE = L"GameAssembly.dll";
+static const auto& enc_target_proc() {
+    static constexpr enc_detail::encrypted_wstring e(L"ROB RUN.exe");
+    return e;
+}
+static const auto& enc_target_module() {
+    static constexpr enc_detail::encrypted_wstring e(L"GameAssembly.dll");
+    return e;
+}
+#define TARGET_PROC   (enc_detail::decrypted_wstring(enc_target_proc()).buf)
+#define TARGET_MODULE (enc_detail::decrypted_wstring(enc_target_module()).buf)
 
 // Static-field RVAs — discovered at runtime by scanning .data for class names
 static ptrdiff_t RVA_WORLD_ENTITIES    = 0;
@@ -181,16 +190,18 @@ static uint64_t g_unity_base = 0;
 static uint32_t g_unity_size = 0;
 
 static bool verify_rvas(uintptr_t ga_base, bool dbg) {
-    struct { const char* name; uint32_t expected; } checks[] = {
-        { "il2cpp_assembly_get_image",      0x006FDA80 },
-        { "il2cpp_class_from_name",         0x006FDAE0 },
-        { "il2cpp_class_get_type",          0x00635880 },
-        { "il2cpp_domain_assembly_open",    0x006FDE10 },
-        { "il2cpp_domain_get",              0x006FDE20 },
-        { "il2cpp_thread_attach",           0x006FEB20 },
-        { "il2cpp_thread_detach",           0x006FEB40 },
-        { "il2cpp_type_get_object",         0x006FED30 },
-    };
+    struct { char name[40]; uint32_t expected; } checks[8];
+    {
+        auto fill = [](char* dst, const char* src) { while ((*dst++ = *src++)); };
+        fill(checks[0].name, ENC("il2cpp_assembly_get_image"));   checks[0].expected = 0x006FDA80;
+        fill(checks[1].name, ENC("il2cpp_class_from_name"));      checks[1].expected = 0x006FDAE0;
+        fill(checks[2].name, ENC("il2cpp_class_get_type"));       checks[2].expected = 0x00635880;
+        fill(checks[3].name, ENC("il2cpp_domain_assembly_open")); checks[3].expected = 0x006FDE10;
+        fill(checks[4].name, ENC("il2cpp_domain_get"));           checks[4].expected = 0x006FDE20;
+        fill(checks[5].name, ENC("il2cpp_thread_attach"));        checks[5].expected = 0x006FEB20;
+        fill(checks[6].name, ENC("il2cpp_thread_detach"));        checks[6].expected = 0x006FEB40;
+        fill(checks[7].name, ENC("il2cpp_type_get_object"));      checks[7].expected = 0x006FED30;
+    }
 
     IMAGE_DOS_HEADER dos{};
     if (!read_mem(ga_base, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE)
@@ -483,9 +494,9 @@ static uint64_t entry_component(uint64_t object) {
         if (!PL(native)) continue;
         uint64_t handle = rpm<uint64_t>((uintptr_t)(native + 0x18)) & ~7ULL;
         uint64_t managed = PL(handle) ? rpm<uint64_t>((uintptr_t)handle) : 0;
-        if (u_is(managed, "UnityEntry")) return managed;
+        if (u_is(managed, ENC("UnityEntry"))) return managed;
         managed = rpm<uint64_t>((uintptr_t)(native + 0x28));
-        if (u_is(managed, "UnityEntry")) return managed;
+        if (u_is(managed, ENC("UnityEntry"))) return managed;
     }
     return 0;
 }
@@ -545,7 +556,7 @@ static bool entry_roots_gom(uint64_t gom, gom_roots* roots, bool dbg) {
             bool name_match = false;
             if (PL(object)) {
                 for (unsigned noff = 0x30; noff <= 0x80; noff += 8) {
-                    if (obj_name(object, noff, name, sizeof(name)) && strcmp(name, "UnityEntry") == 0) {
+                    if (obj_name(object, noff, name, sizeof(name)) && strcmp(name, ENC("UnityEntry")) == 0) {
                         name_match = true;
                         break;
                     }
@@ -559,19 +570,19 @@ static bool entry_roots_gom(uint64_t gom, gom_roots* roots, bool dbg) {
 
                 {
                     uint64_t game = rpm<uint64_t>((uintptr_t)(entry + 0x28));
-                    if (!u_is(game, "Game")) { if (dbg) printf("[gom] _game u_is failed\n"); goto next_node; }
+                    if (!u_is(game, ENC("Game"))) { if (dbg) printf("[gom] _game u_is failed\n"); goto next_node; }
 
                     uint64_t model = rpm<uint64_t>((uintptr_t)(game + 0xD8));
-                    if (!u_is(model, "GameModel")) { if (dbg) printf("[gom] GameModel u_is failed\n"); goto next_node; }
+                    if (!u_is(model, ENC("GameModel"))) { if (dbg) printf("[gom] GameModel u_is failed\n"); goto next_node; }
 
                     uint64_t bm = rpm<uint64_t>((uintptr_t)(model + 0x10));
-                    if (!u_is(bm, "BattleModel")) { if (dbg) printf("[gom] BattleModel u_is failed\n"); goto next_node; }
+                    if (!u_is(bm, ENC("BattleModel"))) { if (dbg) printf("[gom] BattleModel u_is failed\n"); goto next_node; }
 
                     uint64_t battle = rpm<uint64_t>((uintptr_t)(bm + 0x90));
-                    if (!u_is(battle, "BattleEntitiesModel")) { if (dbg) printf("[gom] BattleEntitiesModel u_is failed\n"); goto next_node; }
+                    if (!u_is(battle, ENC("BattleEntitiesModel"))) { if (dbg) printf("[gom] BattleEntitiesModel u_is failed\n"); goto next_node; }
 
                     uint64_t world = rpm<uint64_t>((uintptr_t)(battle + 0x60));
-                    if (!u_is(world, "WorldEntitiesModel")) { if (dbg) printf("[gom] WorldEntitiesModel u_is failed\n"); goto next_node; }
+                    if (!u_is(world, ENC("WorldEntitiesModel"))) { if (dbg) printf("[gom] WorldEntitiesModel u_is failed\n"); goto next_node; }
 
                     roots->world = world;
                     roots->battle = battle;
@@ -698,14 +709,14 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int) {
         if (g_device == INVALID_HANDLE_VALUE) {
             DWORD err = GetLastError();
             if (debug) printf("[!] driver device open failed err=%lu\n", err);
-            MessageBoxW(nullptr, L"Driver not loaded", L"Error", MB_OK);
+            MessageBoxW(nullptr, WENC(L"Driver not loaded"), WENC(L"Error"), MB_OK);
             return 1;
         }
         if (debug) printf("[+] driver device opened\n");
         try { g_pid = pid_by_name(TARGET_PROC); }
         catch (const std::exception& e) {
             if (debug) printf("[!] %s\n", e.what());
-            MessageBoxW(nullptr, L"Game not found", L"Error", MB_OK);
+            MessageBoxW(nullptr, WENC(L"Game not found"), WENC(L"Error"), MB_OK);
             CloseHandle(g_device); g_device = nullptr;
             return 1;
         }
@@ -736,7 +747,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int) {
         try { g_proc = attach(TARGET_PROC, g_pid); }
         catch (const std::exception& e) {
             if (debug) printf("[!] attach failed: %s\n", e.what());
-            MessageBoxW(nullptr, L"Could not attach", L"Error", MB_OK);
+            MessageBoxW(nullptr, WENC(L"Could not attach"), WENC(L"Error"), MB_OK);
             return 1;
         }
         if (debug) printf("[+] attached pid=%lu\n", g_pid);
@@ -1070,9 +1081,14 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int) {
                 (unsigned long long)data_base, data_sz);
 
             // Phase 1: find TypeInfo slots → class pointers
-            const char* target_names[] = {
-                "WorldEntitiesModel", "BattleCameraModel", "BattleCharacterModel"
-            };
+            char tn0[32], tn1[32], tn2[32];
+            {
+                auto fill = [](char* dst, const char* src) { while ((*dst++ = *src++)); };
+                fill(tn0, ENC("WorldEntitiesModel"));
+                fill(tn1, ENC("BattleCameraModel"));
+                fill(tn2, ENC("BattleCharacterModel"));
+            }
+            const char* target_names[] = { tn0, tn1, tn2 };
             uintptr_t target_cls[3] = {};
             constexpr int NTARGETS = 3;
 
@@ -1270,7 +1286,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int) {
             ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, g_pid)
             : g_proc;
         Module unity_mod{};
-        try { unity_mod = module_from_peb(qh2, L"UnityPlayer.dll"); }
+        try { unity_mod = module_from_peb(qh2, WENC(L"UnityPlayer.dll")); }
         catch (...) {}
         if (use_drv && qh2) CloseHandle(qh2);
 
@@ -1308,7 +1324,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int) {
                     for (int i = 0; i < 8; i++) {
                         uint64_t val = rpm<uint64_t>((uintptr_t)(sf + i * 8));
                         printf("  +0x%02X = 0x%llX", i * 8, (unsigned long long)val);
-                        if (PL(val) && u_is(val, "Game"))
+                        if (PL(val) && u_is(val, ENC("Game")))
                             printf("  <-- Game instance!");
                         printf("\n");
                     }
@@ -1319,20 +1335,20 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int) {
                     if (!PL(sf)) continue;
                     for (int i = 0; i < 8; i++) {
                         uint64_t game = rpm<uint64_t>((uintptr_t)(sf + i * 8));
-                        if (!PL(game) || !u_is(game, "Game")) continue;
+                        if (!PL(game) || !u_is(game, ENC("Game"))) continue;
                         printf("[static] Game instance @ 0x%llX (statics+0x%X)\n",
                             (unsigned long long)game, i * 8);
                         for (unsigned gm_off : {0xD8u, 0xE0u}) {
                             uint64_t gm = rpm<uint64_t>((uintptr_t)(game + gm_off));
-                            if (PL(gm) && u_is(gm, "GameModel")) {
+                            if (PL(gm) && u_is(gm, ENC("GameModel"))) {
                                 printf("[static] GameModel @ +0x%X = 0x%llX\n", gm_off, (unsigned long long)gm);
                                 uint64_t bm = rpm<uint64_t>((uintptr_t)(gm + 0x10));
-                                if (PL(bm) && u_is(bm, "BattleModel")) {
+                                if (PL(bm) && u_is(bm, ENC("BattleModel"))) {
                                     printf("[static] BattleModel @ 0x%llX\n", (unsigned long long)bm);
                                     uint64_t wem = rpm<uint64_t>((uintptr_t)(bm + 0x518));
                                     printf("[static] WEM(+0x518) @ 0x%llX  u_is=%d\n",
                                         (unsigned long long)wem,
-                                        PL(wem) && u_is(wem, "WorldEntitiesModel") ? 1 : 0);
+                                        PL(wem) && u_is(wem, ENC("WorldEntitiesModel")) ? 1 : 0);
                                     uint64_t cam = rpm<uint64_t>((uintptr_t)(bm + 0x358));
                                     printf("[static] Camera(+0x358) @ 0x%llX\n", (unsigned long long)cam);
                                 }
@@ -1384,7 +1400,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int) {
 
     if (!target_wnd) {
         if (debug) printf("[!] target window not found\n");
-        MessageBoxW(nullptr, L"Target window not found", L"Error", MB_OK);
+        MessageBoxW(nullptr, WENC(L"Target window not found"), WENC(L"Error"), MB_OK);
         return 1;
     }
     if (debug) printf("[+] target hwnd=0x%p\n", (void*)target_wnd);

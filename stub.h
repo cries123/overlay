@@ -37,10 +37,14 @@ struct stub_ctx {
 #pragma section("STUB", read, execute)
 #pragma comment(linker, "/INCLUDE:stub_entry")
 
-__declspec(allocate("STUB")) const char k_asm[]  = "Game.dll";
-__declspec(allocate("STUB")) const char k_asm2[] = "Game";
-__declspec(allocate("STUB")) const char k_ns[]   = "Start";
-__declspec(allocate("STUB")) const char k_name[] = "UnityEntry";
+// XOR key for STUB-section strings (single-byte, non-zero)
+#define STUB_XOR_KEY 0x4B
+
+#define STUB_ENC(c) ((char)((c) ^ STUB_XOR_KEY))
+__declspec(allocate("STUB")) const char k_asm[]  = { STUB_ENC('G'), STUB_ENC('a'), STUB_ENC('m'), STUB_ENC('e'), STUB_ENC('.'), STUB_ENC('d'), STUB_ENC('l'), STUB_ENC('l'), STUB_ENC('\0') };
+__declspec(allocate("STUB")) const char k_asm2[] = { STUB_ENC('G'), STUB_ENC('a'), STUB_ENC('m'), STUB_ENC('e'), STUB_ENC('\0') };
+__declspec(allocate("STUB")) const char k_ns[]   = { STUB_ENC('S'), STUB_ENC('t'), STUB_ENC('a'), STUB_ENC('r'), STUB_ENC('t'), STUB_ENC('\0') };
+__declspec(allocate("STUB")) const char k_name[] = { STUB_ENC('U'), STUB_ENC('n'), STUB_ENC('i'), STUB_ENC('t'), STUB_ENC('y'), STUB_ENC('E'), STUB_ENC('n'), STUB_ENC('t'), STUB_ENC('r'), STUB_ENC('y'), STUB_ENC('\0') };
 
 #pragma code_seg(push, "STUB")
 
@@ -53,6 +57,14 @@ typedef void*  (*fn_class_from_name)(void*, const char*, const char*);
 typedef void*  (*fn_class_get_type)(void*);
 typedef void*  (*fn_type_get_object)(void*);
 typedef void*  (*fn_find_any)(void*, void*);
+
+__declspec(allocate("STUB")) static void stub_decrypt(char* dst, const char* src, int maxlen)
+{
+    for (int i = 0; i < maxlen; i++) {
+        dst[i] = src[i] ^ STUB_XOR_KEY;
+        if (!dst[i]) break;
+    }
+}
 
 extern "C" __declspec(noinline) int __stdcall stub_entry(void* param)
 {
@@ -77,15 +89,22 @@ extern "C" __declspec(noinline) int __stdcall stub_entry(void* param)
 
     if (stage == 2) { *rc = 0; return 0; }
 
+    /* decrypt stub strings on stack */
+    char d_asm[16], d_asm2[8], d_ns[8], d_name[16];
+    stub_decrypt(d_asm,  k_asm,  sizeof(d_asm));
+    stub_decrypt(d_asm2, k_asm2, sizeof(d_asm2));
+    stub_decrypt(d_ns,   k_ns,   sizeof(d_ns));
+    stub_decrypt(d_name, k_name, sizeof(d_name));
+
     /* stage 3+: chain (no attach until stage 4 find_any) */
-    void* asm_ = ((fn_domain_assembly_open)c->fn_domain_assembly_open)(domain, k_asm);
+    void* asm_ = ((fn_domain_assembly_open)c->fn_domain_assembly_open)(domain, d_asm);
     if (!asm_) {
-        asm_ = ((fn_domain_assembly_open)c->fn_domain_assembly_open)(domain, k_asm2);
+        asm_ = ((fn_domain_assembly_open)c->fn_domain_assembly_open)(domain, d_asm2);
         if (!asm_) { *rc = 3; return 3; }
     }
     void* img = ((fn_assembly_get_image)c->fn_assembly_get_image)(asm_);
     if (!img) { *rc = 4; return 4; }
-    void* klass = ((fn_class_from_name)c->fn_class_from_name)(img, k_ns, k_name);
+    void* klass = ((fn_class_from_name)c->fn_class_from_name)(img, d_ns, d_name);
     if (!klass) { *rc = 5; return 5; }
     if (stage == 3) {
         o[0] = (uint64_t)klass;

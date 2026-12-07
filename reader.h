@@ -4,7 +4,8 @@
 #include <cstdint>
 #include <vector>
 
-#define DRIVER_PATH L"\\\\.\\RdrSync"
+#include "crypt.h"
+#define DRIVER_PATH WENC(L"\\\\.\\RdrSync")
 
 #define IOCTL_READ_MEMORY  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_WRITE_MEMORY CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
