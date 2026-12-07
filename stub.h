@@ -54,8 +54,9 @@ typedef void*  (*fn_class_get_type)(void*);
 typedef void*  (*fn_type_get_object)(void*);
 typedef void*  (*fn_find_any)(void*, void*);
 
-extern "C" __declspec(noinline) int __stdcall stub_entry(stub_ctx* c)
+extern "C" __declspec(noinline) int __stdcall stub_entry(void* param)
 {
+    stub_ctx* c = (stub_ctx*)param;
     volatile uint64_t* o = c->out;
     for (int i = 0; i < 8; i++) o[i] = 0;
     uint32_t stage = c->max_stage;
